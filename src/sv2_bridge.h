@@ -36,6 +36,14 @@
 /* How far a pool min_ntime may differ from our tip's template ntime. */
 #define SV2_TIP_NTIME_SKEW_SECS	7200
 
+/*
+ * Maximum target ratio permitted between a pool tip and our newest tip.
+ * Bitcoin Cash ASERT adjusts nbits on every block (half-life 2 days = 172,800s),
+ * so a 2x factor absorbs normal per-block steps, compact exponent rollovers,
+ * and multi-hour stalls while still rejecting wrong-chain difficulties.
+ */
+#define SV2_TIP_NBITS_MAX_FACTOR	2
+
 /* Bounded history of tips we have built a local template on. */
 struct sv2_tip_ring {
 	uint8_t hash[SV2_TIP_RING][32];
@@ -95,6 +103,9 @@ enum sv2_tip_rel sv2_tip_relation(const struct sv2_tip_ring *r,
  * Cheap sanity checks on a pool tip we have never seen, against our newest one:
  * not a header proof, only a filter for tips that cannot be a sibling or child
  * of ours. Passes vacuously when the ring is empty.
+ *
+ * pool_nbits must represent a valid target within SV2_TIP_NBITS_MAX_FACTOR of
+ * our newest tip's target (allowing per-block BCH ASERT updates).
  *
  * pool_ntime is a SetNewPrevHash min_ntime and the ring's is the ntime of the
  * template we built on that tip — both proposals for the next block's timestamp,

@@ -30,6 +30,13 @@
 #define SV2_MSG_CHANNEL_ENDPOINT_CHANGED	0x03
 #define SV2_MSG_RECONNECT			0x04
 
+/* Extension negotiation (SV2 extension 0x0001) */
+#define SV2_EXT_NEGOTIATION			0x0001
+#define SV2_MSG_REQUEST_EXTENSIONS		0x00
+#define SV2_MSG_REQUEST_EXTENSIONS_SUCCESS	0x01
+#define SV2_MSG_REQUEST_EXTENSIONS_ERROR	0x02
+#define SV2_MAX_REQ_EXTENSIONS			256
+
 /* Mining protocol message types */
 #define SV2_MSG_OPEN_STANDARD_MINING_CHANNEL		0x10
 #define SV2_MSG_OPEN_STANDARD_MINING_CHANNEL_SUCCESS	0x11
@@ -142,6 +149,27 @@ struct sv2_setup_connection_success {
 struct sv2_setup_connection_error {
 	uint32_t flags;
 	char error_code[SV2_MAX_STR_LEN + 1];
+};
+
+/* Extensions Negotiation (extension 0x0001) */
+struct sv2_request_extensions {
+	uint16_t request_id;
+	uint16_t count;
+	uint16_t extensions[SV2_MAX_REQ_EXTENSIONS];
+};
+
+struct sv2_request_extensions_success {
+	uint16_t request_id;
+	uint16_t count;
+	uint16_t extensions[SV2_MAX_REQ_EXTENSIONS];
+};
+
+struct sv2_request_extensions_error {
+	uint16_t request_id;
+	uint16_t unsupported_count;
+	uint16_t unsupported[SV2_MAX_REQ_EXTENSIONS];
+	uint16_t required_count;
+	uint16_t required[SV2_MAX_REQ_EXTENSIONS];
 };
 
 struct sv2_open_standard_channel {

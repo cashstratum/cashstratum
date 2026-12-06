@@ -105,6 +105,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 	struct sv2_submit_shares_standard ss;
 	struct sv2_submit_shares_extended se;
 	struct sv2_close_channel cl;
+	struct sv2_request_extensions re;
+	struct sv2_request_extensions_success res;
+	struct sv2_request_extensions_error ree;
 	const uint8_t *payload;
 	uint32_t plen;
 	uint8_t msg_type;
@@ -175,6 +178,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 				(void)sv2_decode_submit_shares_standard(payload, plen, &ss);
 				(void)sv2_decode_submit_shares_extended(payload, plen, &se);
 				(void)sv2_decode_close_channel(payload, plen, &cl);
+				(void)sv2_decode_request_extensions(payload, plen, &re);
+				(void)sv2_decode_request_extensions_success(payload, plen, &res);
+				(void)sv2_decode_request_extensions_error(payload, plen, &ree);
 				try_client_decoders(payload, plen);
 				try_jd_decoders(payload, plen);
 				break;
@@ -190,6 +196,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 	(void)sv2_decode_submit_shares_standard(data, plen, &ss);
 	(void)sv2_decode_submit_shares_extended(data, plen, &se);
 	(void)sv2_decode_close_channel(data, plen, &cl);
+	(void)sv2_decode_request_extensions(data, plen, &re);
+	(void)sv2_decode_request_extensions_success(data, plen, &res);
+	(void)sv2_decode_request_extensions_error(data, plen, &ree);
 	try_client_decoders(data, plen);
 	try_jd_decoders(data, plen);
 
@@ -398,6 +407,23 @@ static void seed_inputs(void)
 		if (sv2_encode_set_custom_mining_job(buf + 6, sizeof(buf) - 6, &plen, &scmj)) {
 			sv2_encode_header(buf, SV2_CHANNEL_MSG_BIT,
 					  SV2_MSG_SET_CUSTOM_MINING_JOB, (uint32_t)plen);
+			LLVMFuzzerTestOneInput(buf, 6 + plen);
+		}
+	}
+
+	/* Valid-ish RequestExtensions (extension 0x0001) */
+	{
+		struct sv2_request_extensions re;
+		size_t plen = 0;
+
+		memset(&re, 0, sizeof(re));
+		re.request_id = 1;
+		re.count = 2;
+		re.extensions[0] = 0x0002;
+		re.extensions[1] = 0x4c54;
+		if (sv2_encode_request_extensions(buf + 6, sizeof(buf) - 6, &plen, &re)) {
+			sv2_encode_header(buf, SV2_EXT_NEGOTIATION,
+					  SV2_MSG_REQUEST_EXTENSIONS, (uint32_t)plen);
 			LLVMFuzzerTestOneInput(buf, 6 + plen);
 		}
 	}

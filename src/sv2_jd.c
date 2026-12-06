@@ -3180,12 +3180,6 @@ uint8_t *sv2_jd_handle_frame(int64_t client_id, const uint8_t *frame,
 		return NULL;
 	if (framelen < SV2_FRAME_HEADER_LEN + fr.msg_length)
 		return NULL;
-	/* Spec §3.4: unknown extension_type MUST be discarded and ignored */
-	if (fr.extension_type & SV2_EXTENSION_MASK) {
-		LOGDEBUG("SV2 JD client %"PRId64" ignoring extension 0x%04x msg 0x%02x",
-			 client_id, fr.extension_type, fr.msg_type);
-		return NULL;
-	}
 	/* Policy cap below U24 max — large frames pin 2× payload on the conn. */
 	if (fr.msg_length > SV2_MAX_JD_PAYLOAD) {
 		LOGNOTICE("SV2 JD client %"PRId64" frame type 0x%02x payload %u > "
@@ -3195,6 +3189,34 @@ uint8_t *sv2_jd_handle_frame(int64_t client_id, const uint8_t *frame,
 	}
 	payload = frame + SV2_FRAME_HEADER_LEN;
 	plen = fr.msg_length;
+
+	/* Extension 0x0001: answer RequestExtensions right after SetupConnection
+	 * so clients negotiating extensions do not stall waiting for a reply. */
+	if (fr.extension_type == SV2_EXT_NEGOTIATION &&
+	    fr.msg_type == SV2_MSG_REQUEST_EXTENSIONS) {
+		c = client_get(client_id, true);
+		if (!c)
+			return NULL;
+		if (c->setup_ok) {
+			uint16_t req_id = 0, req_cnt = 0;
+
+			ret = sv2_reply_request_extensions_unsupported(payload, plen,
+								       &req_id, &req_cnt,
+								       replylen);
+			if (ret)
+				LOGDEBUG("SV2 JD client %"PRId64" RequestExtensions id=%u (%u requested): none supported",
+					 client_id, req_id, req_cnt);
+		}
+		client_put(c);
+		return ret;
+	}
+
+	/* Spec §3.4: unknown extension_type MUST be discarded and ignored */
+	if (fr.extension_type & SV2_EXTENSION_MASK) {
+		LOGDEBUG("SV2 JD client %"PRId64" ignoring extension 0x%04x msg 0x%02x",
+			 client_id, fr.extension_type, fr.msg_type);
+		return NULL;
+	}
 
 	/* Ref held for entire handler so sender-thread drop cannot free c. */
 	c = client_get(client_id, true);

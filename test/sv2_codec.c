@@ -835,6 +835,157 @@ static void test_payload_policy_caps(void)
 	}
 }
 
+static void test_request_extensions_roundtrip(void)
+{
+	struct sv2_request_extensions req, req_out;
+	struct sv2_request_extensions_success ok, ok_out;
+	struct sv2_request_extensions_error err, err_out;
+	uint8_t buf[600];
+	size_t len = 0;
+
+	/* Empty requested list -> RequestExtensions roundtrip + Success reply */
+	memset(&req, 0, sizeof(req));
+	req.request_id = 7;
+	req.count = 0;
+	expect(sv2_encode_request_extensions(buf, sizeof(buf), &len, &req),
+	       "encode empty RequestExtensions");
+	expect(len == 4, "empty RequestExtensions length");
+	expect(sv2_decode_request_extensions(buf, (uint32_t)len, &req_out),
+	       "decode empty RequestExtensions");
+	expect(req_out.request_id == 7 && req_out.count == 0,
+	       "empty RequestExtensions fields");
+
+	{
+		uint16_t rid = 0, cnt = 99;
+		size_t rlen = 0;
+		uint8_t *frame = sv2_reply_request_extensions_unsupported(buf, (uint32_t)len,
+									  &rid, &cnt, &rlen);
+		struct sv2_frame fr;
+
+		expect(frame != NULL && rlen == SV2_FRAME_HEADER_LEN + 4,
+		       "empty RequestExtensions produces Success frame");
+		expect(rid == 7 && cnt == 0, "empty reply metadata");
+		expect(sv2_decode_header(frame, rlen, &fr), "decode empty reply header");
+		expect(fr.extension_type == SV2_EXT_NEGOTIATION &&
+		       fr.msg_type == SV2_MSG_REQUEST_EXTENSIONS_SUCCESS &&
+		       fr.msg_length == 4, "empty reply header fields");
+		expect(sv2_decode_request_extensions_success(frame + SV2_FRAME_HEADER_LEN,
+							     fr.msg_length, &ok_out),
+		       "decode Success payload from reply");
+		expect(ok_out.request_id == 7 && ok_out.count == 0,
+		       "Success payload fields");
+		dealloc(frame);
+	}
+
+	/* Single and multiple requested extensions -> exact wire bytes + Error reply */
+	memset(&req, 0, sizeof(req));
+	req.request_id = 1;
+	req.count = 3;
+	req.extensions[0] = 0x0002;
+	req.extensions[1] = 0x4c54;
+	req.extensions[2] = 0x5052;
+	expect(sv2_encode_request_extensions(buf, sizeof(buf), &len, &req),
+	       "encode 3-item RequestExtensions");
+	expect(len == 10, "3-item RequestExtensions length");
+	expect(sv2_decode_request_extensions(buf, (uint32_t)len, &req_out),
+	       "decode 3-item RequestExtensions");
+	expect(req_out.request_id == 1 && req_out.count == 3 &&
+	       req_out.extensions[0] == 0x0002 &&
+	       req_out.extensions[1] == 0x4c54 &&
+	       req_out.extensions[2] == 0x5052,
+	       "3-item RequestExtensions fields");
+
+	{
+		static const uint8_t expected_frame[18] = {
+			0x01, 0x00, 0x02, 0x0c, 0x00, 0x00, /* ext=0x0001, msg=0x02, len=12 */
+			0x01, 0x00,                         /* request_id=1 */
+			0x03, 0x00,                         /* unsupported count=3 */
+			0x02, 0x00, 0x54, 0x4c, 0x52, 0x50, /* 0x0002, 0x4C54, 0x5052 LE */
+			0x00, 0x00                          /* required count=0 */
+		};
+		uint16_t rid = 0, cnt = 0;
+		size_t rlen = 0;
+		uint8_t *frame = sv2_reply_request_extensions_unsupported(buf, (uint32_t)len,
+									  &rid, &cnt, &rlen);
+
+		expect(frame != NULL && rlen == sizeof(expected_frame),
+		       "3-item RequestExtensions produces Error frame");
+		expect(rid == 1 && cnt == 3, "3-item reply metadata");
+		expect(frame && !memcmp(frame, expected_frame, sizeof(expected_frame)),
+		       "Error frame wire bytes match SV2 spec 0x0001");
+		expect(frame && sv2_decode_request_extensions_error(frame + SV2_FRAME_HEADER_LEN,
+								    (uint32_t)(rlen - SV2_FRAME_HEADER_LEN),
+								    &err_out),
+		       "decode Error payload from reply");
+		expect(err_out.request_id == 1 && err_out.unsupported_count == 3 &&
+		       err_out.required_count == 0 &&
+		       err_out.unsupported[1] == 0x4c54 &&
+		       err_out.unsupported[2] == 0x5052,
+		       "Error payload fields");
+		dealloc(frame);
+	}
+
+	/* Roundtrip Success and Error with non-empty arrays */
+	memset(&ok, 0, sizeof(ok));
+	ok.request_id = 42;
+	ok.count = 1;
+	ok.extensions[0] = 0x0002;
+	expect(sv2_encode_request_extensions_success(buf, sizeof(buf), &len, &ok),
+	       "encode non-empty Success");
+	expect(sv2_decode_request_extensions_success(buf, (uint32_t)len, &ok_out),
+	       "decode non-empty Success");
+	expect(ok_out.request_id == 42 && ok_out.count == 1 &&
+	       ok_out.extensions[0] == 0x0002, "non-empty Success fields");
+
+	memset(&err, 0, sizeof(err));
+	err.request_id = 9;
+	err.unsupported_count = 1;
+	err.unsupported[0] = 0x0003;
+	err.required_count = 1;
+	err.required[0] = 0x0005;
+	expect(sv2_encode_request_extensions_error(buf, sizeof(buf), &len, &err),
+	       "encode Error with required list");
+	expect(sv2_decode_request_extensions_error(buf, (uint32_t)len, &err_out),
+	       "decode Error with required list");
+	expect(err_out.request_id == 9 && err_out.unsupported_count == 1 &&
+	       err_out.unsupported[0] == 0x0003 && err_out.required_count == 1 &&
+	       err_out.required[0] == 0x0005, "Error with required list fields");
+
+	/* Rejections: truncated, trailing bytes, over-limit counts, short buffers */
+	expect(!sv2_decode_request_extensions(buf, 3, &req_out),
+	       "truncated RequestExtensions rejected");
+	{
+		uint8_t bad[7] = { 0x01, 0x00, 0x01, 0x00, 0x02, 0x00, 0xff };
+		size_t rlen = 99;
+
+		expect(!sv2_decode_request_extensions(bad, 5, &req_out),
+		       "short list in RequestExtensions rejected");
+		expect(!sv2_decode_request_extensions(bad, 7, &req_out),
+		       "trailing byte in RequestExtensions rejected");
+		expect(sv2_reply_request_extensions_unsupported(bad, 7, NULL, NULL, &rlen) == NULL &&
+		       rlen == 0, "malformed RequestExtensions produces NULL reply");
+	}
+	{
+		uint8_t over[4] = { 0x01, 0x00, 0x01, 0x01 }; /* count = 257 > 256 */
+
+		expect(!sv2_decode_request_extensions(over, 4, &req_out),
+		       "over-limit RequestExtensions count rejected");
+		expect(!sv2_decode_request_extensions_success(over, 4, &ok_out),
+		       "over-limit Success count rejected");
+	}
+	expect(!sv2_decode_request_extensions_error(buf, 5, &err_out),
+	       "truncated Error rejected");
+	expect(!sv2_encode_request_extensions(buf, 3, &len, &req),
+	       "short encode buffer rejected for RequestExtensions");
+	expect(!sv2_encode_request_extensions_success(buf, 5, &len, &ok),
+	       "short encode buffer rejected for Success");
+	expect(!sv2_encode_request_extensions_error(buf, 9, &len, &err),
+	       "short encode buffer rejected for Error");
+	req.count = SV2_MAX_REQ_EXTENSIONS + 1;
+	expect(!sv2_encode_request_extensions(buf, sizeof(buf), &len, &req),
+	       "over-limit encode rejected for RequestExtensions");
+}
+
 int main(void)
 {
 	failures = 0;
@@ -851,6 +1002,7 @@ int main(void)
 	test_client_codec_roundtrip();
 	test_client_jd_codec_roundtrip();
 	test_payload_policy_caps();
+	test_request_extensions_roundtrip();
 	if (failures) {
 		fprintf(stderr, "%d test(s) failed\n", failures);
 		return 1;

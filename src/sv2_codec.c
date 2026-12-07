@@ -1432,3 +1432,187 @@ bool sv2_build_frame(uint16_t extension_type, uint8_t msg_type,
 	*out = buf;
 	return true;
 }
+
+static bool read_u16_seq(const uint8_t **p, const uint8_t *end,
+			uint16_t *arr, uint16_t *count_out)
+{
+	uint16_t count = 0, i;
+
+	if (!sv2_read_u16(p, end, &count))
+		return false;
+	if (count > SV2_MAX_REQ_EXTENSIONS)
+		return false;
+	if (!have_n(*p, end, (size_t)count * 2))
+		return false;
+	for (i = 0; i < count; i++) {
+		if (!sv2_read_u16(p, end, &arr[i]))
+			return false;
+	}
+	*count_out = count;
+	return true;
+}
+
+static void write_u16_seq(uint8_t **p, const uint16_t *arr, uint16_t count)
+{
+	uint16_t i;
+
+	sv2_write_u16(p, count);
+	for (i = 0; i < count; i++)
+		sv2_write_u16(p, arr[i]);
+}
+
+static bool decode_u16_list_msg(const uint8_t *payload, uint32_t len,
+				uint16_t *req_id_out, uint16_t *arr,
+				uint16_t *count_out)
+{
+	const uint8_t *p, *end;
+
+	if (!payload || len < 4)
+		return false;
+	p = payload;
+	end = payload + len;
+	if (!sv2_read_u16(&p, end, req_id_out) ||
+	    !read_u16_seq(&p, end, arr, count_out))
+		return false;
+	return p == end;
+}
+
+static bool encode_u16_list_msg(uint8_t *buf, size_t bufsz, size_t *outlen,
+				uint16_t req_id, const uint16_t *arr,
+				uint16_t count)
+{
+	uint8_t *p = buf;
+	size_t need;
+
+	if (!buf || !outlen || count > SV2_MAX_REQ_EXTENSIONS)
+		return false;
+	need = 2 + 2 + (size_t)count * 2;
+	if (bufsz < need)
+		return false;
+	sv2_write_u16(&p, req_id);
+	write_u16_seq(&p, arr, count);
+	return finish_encode(buf, p, bufsz, outlen);
+}
+
+bool sv2_decode_request_extensions(const uint8_t *payload, uint32_t len,
+				   struct sv2_request_extensions *out)
+{
+	if (!out)
+		return false;
+	memset(out, 0, sizeof(*out));
+	return decode_u16_list_msg(payload, len, &out->request_id,
+				   out->extensions, &out->count);
+}
+
+bool sv2_encode_request_extensions(uint8_t *buf, size_t bufsz, size_t *outlen,
+				   const struct sv2_request_extensions *m)
+{
+	if (!m)
+		return false;
+	return encode_u16_list_msg(buf, bufsz, outlen, m->request_id,
+				   m->extensions, m->count);
+}
+
+bool sv2_encode_request_extensions_success(uint8_t *buf, size_t bufsz, size_t *outlen,
+					   const struct sv2_request_extensions_success *m)
+{
+	if (!m)
+		return false;
+	return encode_u16_list_msg(buf, bufsz, outlen, m->request_id,
+				   m->extensions, m->count);
+}
+
+bool sv2_decode_request_extensions_success(const uint8_t *payload, uint32_t len,
+					   struct sv2_request_extensions_success *out)
+{
+	if (!out)
+		return false;
+	memset(out, 0, sizeof(*out));
+	return decode_u16_list_msg(payload, len, &out->request_id,
+				   out->extensions, &out->count);
+}
+
+bool sv2_encode_request_extensions_error(uint8_t *buf, size_t bufsz, size_t *outlen,
+					 const struct sv2_request_extensions_error *m)
+{
+	uint8_t *p = buf;
+	size_t need;
+
+	if (!buf || !outlen || !m ||
+	    m->unsupported_count > SV2_MAX_REQ_EXTENSIONS ||
+	    m->required_count > SV2_MAX_REQ_EXTENSIONS)
+		return false;
+	need = 2 + 2 + (size_t)m->unsupported_count * 2 +
+	       2 + (size_t)m->required_count * 2;
+	if (bufsz < need)
+		return false;
+	sv2_write_u16(&p, m->request_id);
+	write_u16_seq(&p, m->unsupported, m->unsupported_count);
+	write_u16_seq(&p, m->required, m->required_count);
+	return finish_encode(buf, p, bufsz, outlen);
+}
+
+bool sv2_decode_request_extensions_error(const uint8_t *payload, uint32_t len,
+					 struct sv2_request_extensions_error *out)
+{
+	const uint8_t *p, *end;
+
+	if (!out)
+		return false;
+	memset(out, 0, sizeof(*out));
+	if (!payload || len < 6)
+		return false;
+	p = payload;
+	end = payload + len;
+	if (!sv2_read_u16(&p, end, &out->request_id) ||
+	    !read_u16_seq(&p, end, out->unsupported, &out->unsupported_count) ||
+	    !read_u16_seq(&p, end, out->required, &out->required_count))
+		return false;
+	return p == end;
+}
+
+uint8_t *sv2_reply_request_extensions_unsupported(const uint8_t *payload, uint32_t len,
+						  uint16_t *request_id_out,
+						  uint16_t *count_out,
+						  size_t *replylen)
+{
+	struct sv2_request_extensions req;
+	uint8_t pbuf[6 + SV2_MAX_REQ_EXTENSIONS * 2];
+	size_t plen = 0;
+	uint8_t *frame = NULL;
+	uint8_t msg_type;
+
+	if (replylen)
+		*replylen = 0;
+	if (!replylen || !sv2_decode_request_extensions(payload, len, &req))
+		return NULL;
+	if (request_id_out)
+		*request_id_out = req.request_id;
+	if (count_out)
+		*count_out = req.count;
+
+	if (req.count == 0) {
+		struct sv2_request_extensions_success ok;
+
+		memset(&ok, 0, sizeof(ok));
+		ok.request_id = req.request_id;
+		if (!sv2_encode_request_extensions_success(pbuf, sizeof(pbuf), &plen, &ok))
+			return NULL;
+		msg_type = SV2_MSG_REQUEST_EXTENSIONS_SUCCESS;
+	} else {
+		struct sv2_request_extensions_error err;
+
+		memset(&err, 0, sizeof(err));
+		err.request_id = req.request_id;
+		err.unsupported_count = req.count;
+		memcpy(err.unsupported, req.extensions,
+		       (size_t)req.count * sizeof(uint16_t));
+		if (!sv2_encode_request_extensions_error(pbuf, sizeof(pbuf), &plen, &err))
+			return NULL;
+		msg_type = SV2_MSG_REQUEST_EXTENSIONS_ERROR;
+	}
+	if (!sv2_build_frame(SV2_EXT_NEGOTIATION, msg_type, pbuf, (uint32_t)plen,
+			     &frame, replylen))
+		return NULL;
+	return frame;
+}

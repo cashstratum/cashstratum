@@ -209,4 +209,25 @@ bool sv2_build_frame(uint16_t extension_type, uint8_t msg_type,
 		     const uint8_t *payload, uint32_t payload_len,
 		     uint8_t **out, size_t *outlen);
 
+/* Extensions Negotiation (extension 0x0001) */
+bool sv2_decode_request_extensions(const uint8_t *payload, uint32_t len,
+				   struct sv2_request_extensions *out);
+bool sv2_encode_request_extensions(uint8_t *buf, size_t bufsz, size_t *outlen,
+				   const struct sv2_request_extensions *m);
+bool sv2_encode_request_extensions_success(uint8_t *buf, size_t bufsz, size_t *outlen,
+					   const struct sv2_request_extensions_success *m);
+bool sv2_decode_request_extensions_success(const uint8_t *payload, uint32_t len,
+					   struct sv2_request_extensions_success *out);
+bool sv2_encode_request_extensions_error(uint8_t *buf, size_t bufsz, size_t *outlen,
+					 const struct sv2_request_extensions_error *m);
+bool sv2_decode_request_extensions_error(const uint8_t *payload, uint32_t len,
+					 struct sv2_request_extensions_error *out);
+
+/* Decode RequestExtensions and build the full reply frame (Success if 0
+ * extensions requested, Error listing all as unsupported otherwise). */
+uint8_t *sv2_reply_request_extensions_unsupported(const uint8_t *payload, uint32_t len,
+						  uint16_t *request_id_out,
+						  uint16_t *count_out,
+						  size_t *replylen);
+
 #endif /* SV2_CODEC_H */

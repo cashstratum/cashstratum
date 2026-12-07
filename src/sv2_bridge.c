@@ -58,6 +58,57 @@ enum sv2_tip_rel sv2_tip_relation(const struct sv2_tip_ring *r,
 	return SV2_TIP_AHEAD;
 }
 
+static bool nbits_normalize(uint32_t nbits, uint32_t *mant_out, int *exp_out)
+{
+	uint32_t size = nbits >> 24;
+	uint32_t mant = nbits & 0x007fffffU;
+	int bit_exp;
+
+	if ((nbits & 0x00800000U) != 0 || size == 0 || size > 34 || mant == 0)
+		return false;
+	if (size < 3) {
+		mant >>= 8 * (3 - size);
+		if (!mant)
+			return false;
+		size = 3;
+	}
+	bit_exp = (int)(size - 3) * 8;
+	while ((mant & 0x800000U) == 0) {
+		mant <<= 1;
+		bit_exp--;
+	}
+	*mant_out = mant;
+	*exp_out = bit_exp;
+	return true;
+}
+
+static bool nbits_within_factor(uint32_t a, uint32_t b, uint32_t factor)
+{
+	uint32_t ma, mb;
+	int ea, eb, d;
+	uint64_t hi, lo;
+
+	if (factor == 0)
+		return false;
+	if (!nbits_normalize(a, &ma, &ea) || !nbits_normalize(b, &mb, &eb))
+		return false;
+	if (ea < eb) {
+		uint32_t tm = ma;
+		int te = ea;
+
+		ma = mb;
+		ea = eb;
+		mb = tm;
+		eb = te;
+	}
+	d = ea - eb;
+	if (d > 30 || ((uint64_t)1 << d) > (uint64_t)factor * 2)
+		return false;
+	hi = (uint64_t)ma << d;
+	lo = (uint64_t)mb;
+	return hi <= lo * factor && lo <= hi * factor;
+}
+
 enum sv2_tip_reject sv2_tip_plausible(const struct sv2_tip_ring *r,
 				      uint32_t pool_nbits, uint32_t pool_ntime)
 {
@@ -68,11 +119,10 @@ enum sv2_tip_reject sv2_tip_plausible(const struct sv2_tip_ring *r,
 	local_nbits = r->nbits[r->newest];
 	local_ntime = r->ntime[r->newest];
 	/*
-	 * Both are the bits for the block being worked on, so they agree on any
-	 * tip a block apart — except across a retarget, where a false reject only
-	 * costs the bridge label, never the pool work itself.
+	 * On BCH ASERT updates nbits on every block, so compare compact targets
+	 * within a bounded factor instead of requiring bit-for-bit equality.
 	 */
-	if (pool_nbits != local_nbits)
+	if (!nbits_within_factor(pool_nbits, local_nbits, SV2_TIP_NBITS_MAX_FACTOR))
 		return SV2_TIP_NBITS;
 	/* 64 bit arithmetic: either timestamp may be near the u32 ceiling. */
 	if ((uint64_t)pool_ntime > (uint64_t)local_ntime + SV2_TIP_NTIME_SKEW_SECS)

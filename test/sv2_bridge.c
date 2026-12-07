@@ -98,8 +98,26 @@ static void test_plausible(void)
 	sv2_tip_push(&r, h, 0x17033ec5, local_ntime);
 	expect(sv2_tip_plausible(&r, 0x17033ec5, local_ntime + 60) == SV2_TIP_OK,
 	       "the same nbits and a nearby ntime is plausible");
+	expect(sv2_tip_plausible(&r, 0x17034700, local_ntime + 60) == SV2_TIP_OK,
+	       "per-block BCH ASERT upward target step is plausible");
+	expect(sv2_tip_plausible(&r, 0x17033600, local_ntime + 60) == SV2_TIP_OK,
+	       "per-block BCH ASERT downward target step is plausible");
+	expect(sv2_tip_plausible(&r, 0x17067d8a, local_ntime + 60) == SV2_TIP_OK,
+	       "exact 2x target increase is within the plausibility factor");
+	expect(sv2_tip_plausible(&r, 0x17067d8b, local_ntime + 60) == SV2_TIP_NBITS,
+	       "just past 2x target increase is rejected");
+	expect(sv2_tip_plausible(&r, 0x17019f62, local_ntime + 60) == SV2_TIP_NBITS,
+	       "just past 2x target decrease is rejected");
 	expect(sv2_tip_plausible(&r, 0x1d00ffff, local_ntime) == SV2_TIP_NBITS,
 	       "different difficulty bits are not the same chain");
+	expect(sv2_tip_plausible(&r, 0, local_ntime) == SV2_TIP_NBITS,
+	       "zero nbits is rejected");
+	expect(sv2_tip_plausible(&r, 0x17833ec5, local_ntime) == SV2_TIP_NBITS,
+	       "negative compact nbits is rejected");
+	expect(sv2_tip_plausible(&r, 0x17000000, local_ntime) == SV2_TIP_NBITS,
+	       "zero-mantissa nbits is rejected");
+	expect(sv2_tip_plausible(&r, 0x23010000, local_ntime) == SV2_TIP_NBITS,
+	       "oversized compact exponent is rejected");
 	expect(sv2_tip_plausible(&r, 0x17033ec5,
 				 local_ntime + SV2_TIP_NTIME_SKEW_SECS + 1) ==
 	       SV2_TIP_NTIME_AHEAD, "an ntime hours ahead is rejected");
@@ -113,6 +131,16 @@ static void test_plausible(void)
 	       "timestamps near the u32 ceiling do not overflow");
 	expect(sv2_tip_plausible(&r, 0x17033ec5, 1) == SV2_TIP_NTIME_BEHIND,
 	       "and a wrapped-looking ntime is still rejected");
+
+	/* Compact exponent-byte rollovers (0x177fffff <-> 0x18008000) differ by < 1 ppm. */
+	mkhash(h, 22);
+	sv2_tip_push(&r, h, 0x177fffff, local_ntime);
+	expect(sv2_tip_plausible(&r, 0x18008000, local_ntime) == SV2_TIP_OK,
+	       "exponent-byte upward rollover stays plausible");
+	mkhash(h, 23);
+	sv2_tip_push(&r, h, 0x18008000, local_ntime);
+	expect(sv2_tip_plausible(&r, 0x177fffff, local_ntime) == SV2_TIP_OK,
+	       "exponent-byte downward rollover stays plausible");
 }
 
 static void test_strings(void)

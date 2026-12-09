@@ -72,19 +72,28 @@ by default and do not provision a node. Stratum V2 is an opt-in build (`--sv2`);
 
 ### Release status
 
-**[v1.10.1](https://github.com/cashstratum/cashstratum/releases/tag/v1.10.1)** (2026-12-09) is a security fix: client-supplied strings such as the user agent are sanitised and length-capped before they are stored or logged, and log lines are no longer split. The stratum server changed, so pools rebuild and restart. [v1.10.0](https://github.com/cashstratum/cashstratum/releases/tag/v1.10.0) (2026-12-09) is the first release that ships and documents the Stratum V2 Mining server: an opt-in `--enable-sv2` build (installers: `--sv2`) serves SV2 miners and translators next to V1, with Noise encryption, V1's per-miner difficulty floors and an optional fixed difficulty (`+d=`); see [docs/sv2.md](docs/sv2.md). P2SH32 CashAddr addresses are now accepted as payout addresses, which also fixes a bare P2SH32 username on a V1 solo pool mining to the pool's own address. The API's `/coinbase` names every output by its CashAddr. The stratum server changed, so pools rebuild and restart. [v1.9.0](https://github.com/cashstratum/cashstratum/releases/tag/v1.9.0) (2026-11-22) turns the per-client minimum difficulty into a conf table, `useragent_diff`, with NiceHash, MiningRigRentals and Braiins Hashpower built in; a client held at its floor can now have vardiff bring it back down toward the floor. A solo miner now gets its authorize result and difficulty before the first job, the payout script is published under the instance lock, and startup refuses a non-positive `startdiff`. The API gains `CASHSTRATUM_STRATUM_HOST` for the stratum probe, and `/find-block` keeps found blocks cached. The stratum server changed, so pools rebuild and restart. [v1.8.0](https://github.com/cashstratum/cashstratum/releases/tag/v1.8.0) (2026-11-15) puts the pool text directly after the block height in the coinbase scriptSig, written without a length byte, so explorers and miner screens show it cleanly; outputs, payout split and reward are unchanged. The stratum server changed, so pools rebuild and restart. The API reads jobs from daemons of either layout. [v1.7.2](https://github.com/cashstratum/cashstratum/releases/tag/v1.7.2) (2026-11-12) lets a pro-rata pool set the miners' share of each block that the `cashtop` PROP view estimates, with `miners_pot_bp` in the pool conf; without it the view keeps the 48% it used before. `cashtop` only: the stratum server did not change, so no pool restart is needed. [v1.7.1](https://github.com/cashstratum/cashstratum/releases/tag/v1.7.1) fixed `cashtop` on a solo pool showing blocks found under an earlier fee address as orphaned; it restores them on start. `cashtop` only: the stratum server did not change, so no pool restart is needed. [v1.7.0](https://github.com/cashstratum/cashstratum/releases/tag/v1.7.0) made a fee with a missing or invalid `pooladdress` refuse to start (`poolfee_strict`, on by default), and added the round API for a pro-rata pool, a `cashtop` PROP view and a two-instance guide.
-**v1.6.1** (2026-11-08) makes `cashtop` show each finder's own effort next to the pool's, adds a per-miner round breakdown and a recent network blocks view, and fixes lost block effort on long log lines. Only `cashtop` changed; the stratum server did not, so no pool restart is needed.
-**v1.6.0** (2026-11-03) makes `d=N` in the password pin the difficulty: vardiff and `mining.suggest_difficulty` no longer move it. The stratum server changed, so pools rebuild and restart.
-**v1.5.0** added the `GET /users` snapshot route and served `/coinbase` from a per-height template; the stratum server was unchanged from v1.4.1.
-**v1.4.1** fixed a crash in `cashtop` and left the stratum server unchanged from v1.4.0.
-**v1.4.0** dropped block-sized round bests left on disk by earlier releases and made `cashtop` label what the daemon counts (idle workers, zmq state, pool counts, odds basis); the stratum server changed, so pools rebuild and restart.
-**v1.3.1** added `cashtop`, a read-only terminal dashboard, and left the stratum server unchanged from v1.3.0.
-**v1.3.0** added per-user and per-worker reject statistics, capped the difficulty credited to
-rejected shares, recorded a reason for every disconnect, and shipped a filtered `monitor.sh`. **v1.2.5** fixed the Stratum V2
-Noise certificate version and **v1.2.2** introduced BCHD and Flowee compatibility. See
-[CHANGELOG.md](CHANGELOG.md) for release details and
-deployment evidence. This tree includes the C engine, Go services, installers, unit tests
-and the regtest mining gate.
+Newest first. **Restart** means the stratum server changed, so pools rebuild and restart. Full details and deployment evidence are in [CHANGELOG.md](CHANGELOG.md).
+
+| Release | Date | Restart | What changed |
+|---|---|:---:|---|
+| [v1.10.1](https://github.com/cashstratum/cashstratum/releases/tag/v1.10.1) | 2026-12-09 | yes | Security fix: client strings (user agent, SV2 setup fields) are sanitised and capped before they are stored or logged; log lines are no longer split. See [docs/security/log-injection.md](docs/security/log-injection.md). |
+| [v1.10.0](https://github.com/cashstratum/cashstratum/releases/tag/v1.10.0) | 2026-12-09 | yes | Opt-in Stratum V2 Mining server (`--enable-sv2`, installers `--sv2`) next to V1, with Noise encryption; P2SH32 payout addresses. See [docs/sv2.md](docs/sv2.md). |
+| [v1.9.0](https://github.com/cashstratum/cashstratum/releases/tag/v1.9.0) | 2026-11-22 | yes | `useragent_diff` conf table for per-client minimum difficulty (NiceHash, MiningRigRentals, Braiins built in); solo miners get authorize and difficulty before the first job. |
+| [v1.8.0](https://github.com/cashstratum/cashstratum/releases/tag/v1.8.0) | 2026-11-15 | yes | Pool text sits right after the block height in the coinbase, so explorers and miner screens show it cleanly. |
+| [v1.7.2](https://github.com/cashstratum/cashstratum/releases/tag/v1.7.2) | 2026-11-12 | — | `cashtop` PROP view: set the miners' share per block with `miners_pot_bp`. |
+| [v1.7.1](https://github.com/cashstratum/cashstratum/releases/tag/v1.7.1) | 2026-11-09 | — | `cashtop` on a solo pool no longer shows blocks found under an earlier fee address as orphaned. |
+| [v1.7.0](https://github.com/cashstratum/cashstratum/releases/tag/v1.7.0) | 2026-11-09 | yes | A fee with a missing or invalid `pooladdress` refuses to start (`poolfee_strict`); round API for pro-rata pools; `cashtop` PROP view. |
+| [v1.6.1](https://github.com/cashstratum/cashstratum/releases/tag/v1.6.1) | 2026-11-08 | — | `cashtop` shows each finder's effort, a per-miner round breakdown and recent network blocks. |
+| [v1.6.0](https://github.com/cashstratum/cashstratum/releases/tag/v1.6.0) | 2026-11-03 | yes | `d=N` in the password pins the difficulty; vardiff and `mining.suggest_difficulty` no longer move it. |
+| [v1.5.0](https://github.com/cashstratum/cashstratum/releases/tag/v1.5.0) | 2026-11-02 | — | `GET /users` snapshot route; `/coinbase` served from a per-height template. |
+| [v1.4.1](https://github.com/cashstratum/cashstratum/releases/tag/v1.4.1) | 2026-11-01 | — | Fixed a crash in `cashtop`. |
+| [v1.4.0](https://github.com/cashstratum/cashstratum/releases/tag/v1.4.0) | 2026-11-01 | yes | Drops block-sized round bests left on disk; `cashtop` labels what the daemon counts. |
+| [v1.3.1](https://github.com/cashstratum/cashstratum/releases/tag/v1.3.1) | 2026-10-31 | — | Adds `cashtop`, a read-only terminal dashboard. |
+| [v1.3.0](https://github.com/cashstratum/cashstratum/releases/tag/v1.3.0) | 2026-10-30 | yes | Per-user and per-worker reject statistics; capped difficulty for rejected shares; a reason for every disconnect. |
+| [v1.2.5](https://github.com/cashstratum/cashstratum/releases/tag/v1.2.5) | 2026-10-16 | yes | Fixed the Stratum V2 Noise certificate version. |
+| [v1.2.2](https://github.com/cashstratum/cashstratum/releases/tag/v1.2.2) | 2026-10-06 | yes | BCHD and Flowee compatibility. |
+
+This tree includes the C engine, Go services, installers, unit tests and the regtest mining gate.
 
 ### Release validation
 

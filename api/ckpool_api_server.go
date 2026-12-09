@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/binary"
@@ -14,7 +13,6 @@ import (
 	"io"
 	"log"
 	"math"
-	"math/big"
 	"net"
 	"net/http"
 	"os"
@@ -29,6 +27,7 @@ import (
 	"time"
 
 	"cashstratumapi/internal/apitypes"
+	"cashstratumapi/internal/cashaddr"
 	"cashstratumapi/internal/ckconf"
 )
 
@@ -1006,11 +1005,19 @@ const cashaddrCharset = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
 // "bchreg"/"bchtest" instead.
 var cashaddrPrefix = "bitcoincash"
 
+// Lengths of a bare CashAddr: 42 characters for a 20-byte hash (P2PKH and
+// P2SH), 61 for a 32-byte hash (P2SH32). The same two lengths the daemon's
+// bch_addr_is_cashaddr_shaped() accepts.
+const (
+	bareCashAddrLen   = 42
+	bareCashAddr32Len = 61
+)
+
 // looksLikeCashAddr reports whether token is CashAddr-shaped: it carries one
 // of cashaddrPrefixes case-insensitively, or -- for a bare address, which
-// carries no marker at all -- is exactly 42 characters drawn from
+// carries no marker at all -- is exactly 42 or 61 characters drawn from
 // cashaddrCharset with no ":". A legacy Base58 address never matches either
-// arm (it has no prefix and is not 42 chars of this alphabet), which is
+// arm (it has no prefix and is not 42 or 61 chars of this alphabet), which is
 // deliberate: it is case-significant and must pass through untouched.
 func looksLikeCashAddr(token string) bool {
 	lower := strings.ToLower(token)
@@ -1019,7 +1026,7 @@ func looksLikeCashAddr(token string) bool {
 			return true
 		}
 	}
-	if strings.Contains(token, ":") || len(token) != 42 {
+	if strings.Contains(token, ":") || (len(token) != bareCashAddrLen && len(token) != bareCashAddr32Len) {
 		return false
 	}
 	for _, c := range lower {
@@ -2603,10 +2610,20 @@ func parseCoinbaseOutputs(hexStr string) ([]CoinbaseOutput, int64) {
 		case len(script) > 0 && script[0] == 0x6a:
 			// OP_RETURN — an unspendable commitment, not a payout.
 			out.Type = "op_return"
+		// Each payout is named by its CashAddr on this pool's own network,
+		// so a regtest or testnet output is never shown as a mainnet address.
 		case len(script) == 25 && script[0] == 0x76 && script[1] == 0xa9 &&
 			script[2] == 0x14 && script[23] == 0x88 && script[24] == 0xac:
 			// P2PKH: OP_DUP OP_HASH160 <20> OP_EQUALVERIFY OP_CHECKSIG
-			out.Address = encodeLegacyAddress(script[3:23])
+			out.Address, _ = cashaddr.Encode(cashaddrPrefix, cashaddr.TypeP2PKH, script[3:23])
+			out.Type = "pool_fee"
+		case len(script) == 23 && script[0] == 0xa9 && script[1] == 0x14 && script[22] == 0x87:
+			// P2SH: OP_HASH160 <20> OP_EQUAL
+			out.Address, _ = cashaddr.Encode(cashaddrPrefix, cashaddr.TypeP2SH, script[2:22])
+			out.Type = "pool_fee"
+		case len(script) == 35 && script[0] == 0xaa && script[1] == 0x20 && script[34] == 0x87:
+			// P2SH32: OP_HASH256 <32> OP_EQUAL
+			out.Address, _ = cashaddr.Encode(cashaddrPrefix, cashaddr.TypeP2SH, script[2:34])
 			out.Type = "pool_fee"
 		default:
 			out.Type = "pool_fee"
@@ -2633,44 +2650,6 @@ func parseCoinbaseOutputs(hexStr string) ([]CoinbaseOutput, int64) {
 	}
 
 	return outputs, totalValue
-}
-
-const base58Alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
-
-// encodeLegacyAddress renders a 20-byte HASH160 as a mainnet P2PKH
-// Base58Check address (version byte 0x00).
-//
-// This previously returned fmt.Sprintf("1%x...", pubkeyHash[:8]) — a truncated
-// hex placeholder that merely LOOKED like an address. Anything consuming
-// /coinbase got a value that could never be paid to or reconciled on-chain.
-func encodeLegacyAddress(pubkeyHash []byte) string {
-	if len(pubkeyHash) != 20 {
-		return ""
-	}
-
-	payload := append([]byte{0x00}, pubkeyHash...)
-	first := sha256.Sum256(payload)
-	second := sha256.Sum256(first[:])
-	full := append(payload, second[:4]...)
-
-	// base58 encode
-	num := new(big.Int).SetBytes(full)
-	radix := big.NewInt(58)
-	zero := big.NewInt(0)
-	mod := new(big.Int)
-	var out []byte
-	for num.Cmp(zero) > 0 {
-		num.DivMod(num, radix, mod)
-		out = append([]byte{base58Alphabet[mod.Int64()]}, out...)
-	}
-	// leading zero bytes become '1'
-	for _, b := range full {
-		if b != 0x00 {
-			break
-		}
-		out = append([]byte{'1'}, out...)
-	}
-	return string(out)
 }
 
 func isASCII(s string) bool {

@@ -74,6 +74,21 @@ func TestClassify_SolvedAndConfirmed(t *testing.T) {
 	}
 }
 
+func TestClassify_SV2SolveUnnamedHasNoFinder(t *testing.T) {
+	clock := &fakeClock{t: time.Date(2026, 8, 30, 23, 26, 26, 944000000, time.UTC)}
+	cls, events := newTestClassifier(clock)
+
+	cls.feed("[2026-08-30 23:26:26.944] Block 968433 solved by (unknown) accepted on SV2/JD")
+
+	evt, ok := (*events)[0].(PoolBlockEvent)
+	if !ok {
+		t.Fatalf("event type = %T, want PoolBlockEvent", (*events)[0])
+	}
+	if evt.WorkerName != "" || evt.Username != "" || evt.Worker != nil {
+		t.Errorf("unnamed solve kept a finder: %+v", evt)
+	}
+}
+
 func TestClassify_SubmittedButRejected_NoReason(t *testing.T) {
 	clock := &fakeClock{t: time.Date(2026, 8, 30, 23, 26, 26, 958000000, time.UTC)}
 	cls, events := newTestClassifier(clock)

@@ -43,6 +43,9 @@ static const char noise_protocol_name[] =
 #define SV2_NOISE_NONCE_WATERMARK	(UINT64_MAX - (UINT64_C(1) << 20))
 
 static uint64_t g_nonce_watermark_hits;
+/* How far back certificates are dated, so a client whose clock is a little
+ * behind ours doesn't find one not yet valid */
+#define SV2_NOISE_CERT_SKEW_SECS	3600
 
 struct cipher_state {
 	uint8_t k[32];
@@ -240,6 +243,7 @@ static void hmac_sha256(const uint8_t *key, size_t keylen,
 	crypto_auth_hmacsha256_init(&st, key, keylen);
 	crypto_auth_hmacsha256_update(&st, data, datalen);
 	crypto_auth_hmacsha256_final(&st, out);
+	/* Holds the key padded */
 	sodium_memzero(&st, sizeof(st));
 }
 
@@ -364,16 +368,39 @@ static bool generate_ellswift_keypair(secp256k1_context *secp, uint8_t sk[32],
  *   - One line of 64 lowercase/uppercase hex characters = 32-byte seckey
  * Permissions should be 0600. Files are written mode 0600 when created.
  */
-static bool read_seckey_file(const char *path, uint8_t sk[32])
+/* Returns 1 with the key read, 0 if there is no key file, or -1 if there is
+ * one but it can't be used. Anyone else who could have written it could have
+ * planted a key they know, and anyone who can read it could impersonate the
+ * pool, so it must be this user's own regular file, with no access for
+ * anyone else. */
+static int read_seckey_file(const char *path, uint8_t sk[32])
 {
 	FILE *f;
 	char line[256];
 	char hex[65];
+	struct stat st;
 	size_t n = 0;
+	int fd;
 
-	f = fopen(path, "re");
-	if (!f)
-		return false;
+	fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	if (fd < 0) {
+		if (errno == ENOENT)
+			return 0;
+		LOGERR("SV2 failed to open key file %s: %s", path, strerror(errno));
+		return -1;
+	}
+	if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
+	    (st.st_mode & (S_IRWXG | S_IRWXO))) {
+		LOGERR("SV2 key file %s must be a regular file owned by this user with "
+		       "mode 0600 or stricter", path);
+		close(fd);
+		return -1;
+	}
+	f = fdopen(fd, "r");
+	if (!f) {
+		close(fd);
+		return -1;
+	}
 	hex[0] = '\0';
 	while (fgets(line, sizeof(line), f)) {
 		char *p = line;
@@ -395,10 +422,11 @@ static bool read_seckey_file(const char *path, uint8_t sk[32])
 	sodium_memzero(line, sizeof(line));
 	if (n != 64 || !hex2bin(sk, hex, 32)) {
 		sodium_memzero(hex, sizeof(hex));
-		return false;
+		LOGERR("SV2 key file %s has no 64 hex digit key", path);
+		return -1;
 	}
 	sodium_memzero(hex, sizeof(hex));
-	return true;
+	return 1;
 }
 
 static bool write_seckey_file(const char *path, const uint8_t sk[32], const char *label)
@@ -408,7 +436,7 @@ static bool write_seckey_file(const char *path, const uint8_t sk[32], const char
 	int fd;
 
 	/* Create exclusively when possible so we never clobber an existing key. */
-	fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+	fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
 	if (fd < 0) {
 		if (errno != EEXIST)
 			LOGERR("SV2 failed to create key file %s: %s", path, strerror(errno));
@@ -454,6 +482,7 @@ static bool build_signature_noise_message(const struct sv2_noise_server_keys *ke
 	uint32_t not_valid_after = keys->cert_not_valid_after;
 	time_t now = time(NULL);
 	uint64_t until;
+	bool ok;
 
 	if (now < 0 || (uint64_t)now >= UINT32_MAX || not_valid_after <= valid_from)
 		return false;
@@ -462,7 +491,8 @@ static bool build_signature_noise_message(const struct sv2_noise_server_keys *ke
 	 * renewal lock and retain the same authority and static public keys. */
 	if ((uint64_t)not_valid_after <= (uint64_t)now + 86400) {
 		until = (uint64_t)now + (not_valid_after - valid_from);
-		valid_from = (uint32_t)now;
+		valid_from = now > SV2_NOISE_CERT_SKEW_SECS ?
+			     (uint32_t)(now - SV2_NOISE_CERT_SKEW_SECS) : 0;
 		not_valid_after = until > UINT32_MAX ? UINT32_MAX : (uint32_t)until;
 	}
 
@@ -484,12 +514,10 @@ static bool build_signature_noise_message(const struct sv2_noise_server_keys *ke
 	if (!secp256k1_keypair_create(secp, &keypair, keys->authority_sk))
 		return false;
 	crypto_hash_sha256(mhash, signed_fields, 42);
-	if (!secp256k1_schnorrsig_sign32(secp, out + 10, mhash, &keypair, NULL)) {
-		sodium_memzero(&keypair, sizeof(keypair));
-		return false;
-	}
+	ok = secp256k1_schnorrsig_sign32(secp, out + 10, mhash, &keypair, NULL) == 1;
+	/* It holds the authority's secret key */
 	sodium_memzero(&keypair, sizeof(keypair));
-	return true;
+	return ok;
 }
 
 static void handshake_init_hash(sv2_noise_session_t *s)
@@ -519,6 +547,7 @@ bool sv2_noise_load_server_keys(struct sv2_noise_server_keys *keys,
 	time_t now = time(NULL);
 	bool ok = false;
 	bool auth_new = false, static_new = false;
+	int rd = 0;
 	uint64_t until;
 
 	memset(keys, 0, sizeof(*keys));
@@ -533,15 +562,20 @@ bool sv2_noise_load_server_keys(struct sv2_noise_server_keys *keys,
 	if (now < 0 || (uint64_t)now >= UINT32_MAX)
 		return false;
 	keys->cert_version = SV2_NOISE_CERT_VERSION;
-	keys->cert_valid_from = (uint32_t)now;
+	keys->cert_valid_from = now > SV2_NOISE_CERT_SKEW_SECS ?
+				(uint32_t)(now - SV2_NOISE_CERT_SKEW_SECS) : 0;
 	if (valid_days == 0)
 		valid_days = 365;
 	until = (uint64_t)now + (uint64_t)valid_days * 86400;
 	keys->cert_not_valid_after = until > UINT32_MAX ? UINT32_MAX : (uint32_t)until;
 
-	/* Authority seckey */
-	if (authority_path && authority_path[0] &&
-	    read_seckey_file(authority_path, keys->authority_sk)) {
+	/* Authority seckey. One that's there but can't be used mustn't be
+	 * replaced by a new one without anyone noticing. */
+	if (authority_path && authority_path[0])
+		rd = read_seckey_file(authority_path, keys->authority_sk);
+	if (rd < 0)
+		goto out;
+	if (rd) {
 		if (!seckey_to_pubs(secp, keys->authority_sk, NULL, keys->authority_xonly)) {
 			LOGERR("SV2 authority key file %s is not a valid secp256k1 seckey",
 			       authority_path);
@@ -562,8 +596,12 @@ bool sv2_noise_load_server_keys(struct sv2_noise_server_keys *keys,
 	}
 
 	/* Server static seckey (+ ElligatorSwift pub for handshake) */
-	if (static_path && static_path[0] &&
-	    read_seckey_file(static_path, keys->static_sk)) {
+	rd = 0;
+	if (static_path && static_path[0])
+		rd = read_seckey_file(static_path, keys->static_sk);
+	if (rd < 0)
+		goto out;
+	if (rd) {
 		if (!seckey_to_pubs(secp, keys->static_sk, keys->static_ellswift,
 				    keys->static_xonly)) {
 			LOGERR("SV2 static key file %s is not a valid secp256k1 seckey",
@@ -659,6 +697,7 @@ static bool handshake_act2(sv2_noise_session_t *s, uint8_t **out, size_t *outlen
 	size_t enclen;
 	uint8_t sigmsg[SV2_SIG_NOISE_MSG_LEN];
 	uint8_t k1[32], k2[32];
+	bool ret = false;
 
 	/* e (plaintext 64) */
 	memcpy(p, s->e_ellswift, 64);
@@ -667,26 +706,26 @@ static bool handshake_act2(sv2_noise_session_t *s, uint8_t **out, size_t *outlen
 
 	/* ee: responder is not the handshake initiator (spec 04 §4.4 initiator=false) */
 	if (!ellswift_ecdh(s->secp, s->e_sk, s->e_ellswift, s->re_ellswift, false, shared))
-		goto fail;
+		goto out;
 	mix_key(s, shared, 32);
 
 	/* s encrypted */
 	if (!encrypt_and_hash(s, s->keys->static_ellswift, 64, enc, &enclen))
-		goto fail;
+		goto out;
 	memcpy(p, enc, enclen);
 	p += enclen;
 
 	/* es: our static sk, their ephemeral; still responder (initiator=false) */
 	if (!ellswift_ecdh(s->secp, s->keys->static_sk, s->keys->static_ellswift,
 			   s->re_ellswift, false, shared))
-		goto fail;
+		goto out;
 	mix_key(s, shared, 32);
 
 	/* SIGNATURE_NOISE_MESSAGE */
 	if (!build_signature_noise_message(s->keys, s->secp, sigmsg))
-		goto fail;
+		goto out;
 	if (!encrypt_and_hash(s, sigmsg, SV2_SIG_NOISE_MSG_LEN, enc, &enclen))
-		goto fail;
+		goto out;
 	memcpy(p, enc, enclen);
 	p += enclen;
 
@@ -697,7 +736,7 @@ static bool handshake_act2(sv2_noise_session_t *s, uint8_t **out, size_t *outlen
 	cs_init_key(&s->send_cs, k2);
 	sodium_memzero(k1, 32);
 	sodium_memzero(k2, 32);
-	sodium_memzero(shared, sizeof(shared));
+	/* Nothing after the split needs what made its keys */
 	sodium_memzero(s->e_sk, sizeof(s->e_sk));
 	sodium_memzero(s->ck, sizeof(s->ck));
 	sodium_memzero(&s->cs, sizeof(s->cs));
@@ -707,10 +746,10 @@ static bool handshake_act2(sv2_noise_session_t *s, uint8_t **out, size_t *outlen
 	*out = ckalloc(*outlen);
 	memcpy(*out, buf, *outlen);
 	LOGDEBUG("SV2 Noise handshake act2 complete (%zu bytes)", *outlen);
-	return true;
-fail:
+	ret = true;
+out:
 	sodium_memzero(shared, sizeof(shared));
-	return false;
+	return ret;
 }
 
 bool sv2_noise_handshake_read(sv2_noise_session_t *s, const uint8_t *in, size_t inlen,
@@ -764,6 +803,9 @@ static bool client_verify_certificate(sv2_noise_session_t *s, const uint8_t sigm
 	uint16_t version;
 	time_t now = time(NULL);
 
+	/* Beyond what the certificate's dates can hold */
+	if (now < 0 || (uint64_t)now > UINT32_MAX)
+		return false;
 	version = (uint16_t)sigmsg[0] | ((uint16_t)sigmsg[1] << 8);
 	if (version != SV2_NOISE_CERT_VERSION) {
 		LOGNOTICE("SV2 client: unsupported server certificate version %u", version);
@@ -844,6 +886,7 @@ bool sv2_noise_client_act2(sv2_noise_session_t *s, const uint8_t *in, size_t inl
 	size_t ptlen = 0;
 	uint8_t k1[32], k2[32];
 	const uint8_t *p = in;
+	bool ret = false;
 
 	if (!s || !s->initiator || !s->got_e || s->handshake_done || !in)
 		return false;
@@ -858,26 +901,26 @@ bool sv2_noise_client_act2(sv2_noise_session_t *s, const uint8_t *in, size_t inl
 
 	/* ee: our ephemeral sk, their ephemeral; initiator=true */
 	if (!ellswift_ecdh(s->secp, s->e_sk, s->e_ellswift, s->re_ellswift, true, shared))
-		goto fail;
+		goto out;
 	mix_key(s, shared, 32);
 
 	/* decrypt server static (64 + MAC) into rs_ellswift */
 	if (!decrypt_and_hash(s, p, 64 + SV2_NOISE_MAC_LEN, pt, &ptlen) || ptlen != 64)
-		goto fail;
+		goto out;
 	memcpy(s->rs_ellswift, pt, 64);
 	p += 64 + SV2_NOISE_MAC_LEN;
 
 	/* es: our ephemeral sk, their static; initiator=true */
 	if (!ellswift_ecdh(s->secp, s->e_sk, s->e_ellswift, s->rs_ellswift, true, shared))
-		goto fail;
+		goto out;
 	mix_key(s, shared, 32);
 
 	/* decrypt SIGNATURE_NOISE_MESSAGE (74 + MAC) and verify the certificate */
 	if (!decrypt_and_hash(s, p, SV2_SIG_NOISE_MSG_LEN + SV2_NOISE_MAC_LEN, pt, &ptlen) ||
 	    ptlen != SV2_SIG_NOISE_MSG_LEN)
-		goto fail;
+		goto out;
 	if (!client_verify_certificate(s, pt))
-		goto fail;
+		goto out;
 
 	/* Split — initiator encrypts with c1, decrypts with c2 */
 	hkdf_sha256(s->ck, NULL, 0, k1, k2);
@@ -885,19 +928,18 @@ bool sv2_noise_client_act2(sv2_noise_session_t *s, const uint8_t *in, size_t inl
 	cs_init_key(&s->recv_cs, k2);
 	sodium_memzero(k1, 32);
 	sodium_memzero(k2, 32);
-	sodium_memzero(shared, sizeof(shared));
-	sodium_memzero(pt, sizeof(pt));
+	/* Nothing after the split needs what made its keys */
 	sodium_memzero(s->e_sk, sizeof(s->e_sk));
 	sodium_memzero(s->ck, sizeof(s->ck));
 	sodium_memzero(&s->cs, sizeof(s->cs));
 
 	s->handshake_done = true;
 	LOGDEBUG("SV2 Noise client handshake complete, certificate verified");
-	return true;
-fail:
+	ret = true;
+out:
 	sodium_memzero(shared, sizeof(shared));
 	sodium_memzero(pt, sizeof(pt));
-	return false;
+	return ret;
 }
 
 int sv2_noise_decrypt_frame(sv2_noise_session_t *s, const uint8_t *in, size_t inlen,

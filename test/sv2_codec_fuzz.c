@@ -93,6 +93,100 @@ static void try_jd_decoders(const uint8_t *payload, uint32_t plen)
 	(void)sv2_decode_set_custom_mining_job_error(payload, plen, &scmje);
 }
 
+/*
+ * RequestExtensions (extension 0x0001): payload is request_id u16, count u16,
+ * count x u16, all little-endian, nothing after. count is capped at
+ * SV2_MAX_REQ_EXTENSIONS. The payload is copied into an exact-size heap block
+ * so a sanitizer sees any read past it, then the decoders and the reply
+ * builder are checked against this reference for accept/reject and content.
+ */
+static void ext_fail(const char *what)
+{
+	fprintf(stderr, "sv2_codec_fuzz: RequestExtensions: %s\n", what);
+	abort();
+}
+
+static uint16_t ext_le16(const uint8_t *p)
+{
+	return (uint16_t)(p[0] | (p[1] << 8));
+}
+
+static bool ext_ref_accepts(const uint8_t *p, uint32_t len)
+{
+	if (len < 4)
+		return false;
+	return ext_le16(p + 2) <= SV2_MAX_REQ_EXTENSIONS &&
+	       len == 4 + 2 * (uint32_t)ext_le16(p + 2);
+}
+
+static void fuzz_request_extensions(const uint8_t *payload, uint32_t plen)
+{
+	struct sv2_request_extensions re;
+	struct sv2_request_extensions_success res;
+	struct sv2_request_extensions_error ree;
+	struct sv2_request_extensions_error rep;
+	struct sv2_frame fr;
+	uint8_t *copy = malloc(plen ? plen : 1), *reply;
+	bool want;
+	uint16_t id = 0, cnt = 0, i;
+	size_t rlen = 0;
+
+	if (!copy)
+		return;
+	if (plen)
+		memcpy(copy, payload, plen);
+	want = ext_ref_accepts(copy, plen);
+
+	if (sv2_decode_request_extensions(copy, plen, &re) != want)
+		ext_fail("RequestExtensions accept/reject differs from the reference");
+	if (sv2_decode_request_extensions_success(copy, plen, &res) != want)
+		ext_fail("Success accept/reject differs from the reference");
+	if (want) {
+		if (re.request_id != ext_le16(copy) || re.count != ext_le16(copy + 2) ||
+		    res.count != re.count)
+			ext_fail("decoded header fields differ");
+		for (i = 0; i < re.count; i++)
+			if (re.extensions[i] != ext_le16(copy + 4 + 2 * i))
+				ext_fail("decoded extension id differs");
+	}
+	(void)sv2_decode_request_extensions_error(copy, plen, &ree);
+
+	reply = sv2_reply_request_extensions_unsupported(copy, plen, &id, &cnt, &rlen);
+	if ((reply != NULL) != want)
+		ext_fail("reply built for a rejected request, or missing for an accepted one");
+	if (!reply) {
+		if (rlen)
+			ext_fail("reply length set without a reply");
+		free(copy);
+		return;
+	}
+	if (id != re.request_id || cnt != re.count)
+		ext_fail("reply reported the wrong id or count");
+	if (!sv2_decode_header(reply, rlen, &fr) ||
+	    fr.extension_type != SV2_EXT_NEGOTIATION ||
+	    rlen != SV2_FRAME_HEADER_LEN + fr.msg_length)
+		ext_fail("reply frame header");
+	if (re.count == 0) {
+		if (fr.msg_type != SV2_MSG_REQUEST_EXTENSIONS_SUCCESS ||
+		    !sv2_decode_request_extensions_success(reply + SV2_FRAME_HEADER_LEN,
+							   fr.msg_length, &res) ||
+		    res.request_id != re.request_id || res.count != 0)
+			ext_fail("empty request must get an empty Success");
+	} else {
+		if (fr.msg_type != SV2_MSG_REQUEST_EXTENSIONS_ERROR ||
+		    !sv2_decode_request_extensions_error(reply + SV2_FRAME_HEADER_LEN,
+							 fr.msg_length, &rep) ||
+		    rep.request_id != re.request_id ||
+		    rep.unsupported_count != re.count || rep.required_count != 0)
+			ext_fail("request must get an Error with every id unsupported");
+		for (i = 0; i < re.count; i++)
+			if (rep.unsupported[i] != re.extensions[i])
+				ext_fail("Error lists a different extension id");
+	}
+	free(reply);
+	free(copy);
+}
+
 /* Feed arbitrary bytes through every decoder, both client→server and
  * server→client. Must not crash, hang, or read out of bounds. Return value
  * ignored by libFuzzer. */
@@ -125,6 +219,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 			payload = data + SV2_FRAME_HEADER_LEN;
 			plen = fr.msg_length;
 			msg_type = fr.msg_type;
+			if (fr.extension_type == SV2_EXT_NEGOTIATION)
+				fuzz_request_extensions(payload, plen);
 			switch (msg_type) {
 			case SV2_MSG_SETUP_CONNECTION:
 				(void)sv2_decode_setup_connection(payload, plen, &sc);
@@ -199,6 +295,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 	(void)sv2_decode_request_extensions(data, plen, &re);
 	(void)sv2_decode_request_extensions_success(data, plen, &res);
 	(void)sv2_decode_request_extensions_error(data, plen, &ree);
+	fuzz_request_extensions(data, plen);
 	try_client_decoders(data, plen);
 	try_jd_decoders(data, plen);
 
@@ -426,6 +523,58 @@ static void seed_inputs(void)
 					  SV2_MSG_REQUEST_EXTENSIONS, (uint32_t)plen);
 			LLVMFuzzerTestOneInput(buf, 6 + plen);
 		}
+	}
+
+	/* RequestExtensions: every count that matters against payload lengths
+	 * around the exact size, with unknown, duplicate and 0x0002 ids. */
+	{
+		static const uint32_t counts[] = {
+			0, 1, 2, 3, 255, SV2_MAX_REQ_EXTENSIONS - 1,
+			SV2_MAX_REQ_EXTENSIONS, SV2_MAX_REQ_EXTENSIONS + 1, 300,
+			0x7fff, 0x8000, 0xffff
+		};
+		static const uint16_t ids[] = { 0x0002, 0x4c54, 0x0002, 0x0000, 0xffff, 0x0001 };
+		uint8_t *rb = malloc(6 + 4 + 2 * 0x10000 + 8);
+		unsigned int ci;
+		int delta;
+
+		if (!rb)
+			return;
+		for (ci = 0; ci < sizeof(counts) / sizeof(counts[0]); ci++) {
+			for (delta = -5; delta <= 5; delta++) {
+				long total = 4 + 2 * (long)counts[ci] + delta;
+				uint32_t n, k;
+
+				if (total < 0 || total > 4 + 2 * 0x10000)
+					continue;
+				n = (uint32_t)total;
+				memset(rb, 0, 6 + n);
+				rb[6] = 0x34;
+				rb[7] = 0x12;
+				if (n >= 4) {
+					rb[8] = (uint8_t)(counts[ci] & 0xff);
+					rb[9] = (uint8_t)(counts[ci] >> 8);
+				}
+				for (k = 4; k + 1 < n; k += 2) {
+					uint16_t id = ids[((k - 4) / 2) % 6];
+
+					rb[6 + k] = (uint8_t)(id & 0xff);
+					rb[6 + k + 1] = (uint8_t)(id >> 8);
+				}
+				/* as a payload on its own, and framed as 0x0001/0x00 */
+				fuzz_request_extensions(rb + 6, n);
+				if (n <= SV2_MAX_PAYLOAD) {
+					sv2_encode_header(rb, SV2_EXT_NEGOTIATION,
+							  SV2_MSG_REQUEST_EXTENSIONS, n);
+					LLVMFuzzerTestOneInput(rb, 6 + n);
+				}
+			}
+		}
+		/* No payload at all, and a lone request id */
+		fuzz_request_extensions(rb, 0);
+		fuzz_request_extensions(rb, 1);
+		fuzz_request_extensions(rb, 2);
+		free(rb);
 	}
 
 	/* Length prefix 255 string but short buffer */

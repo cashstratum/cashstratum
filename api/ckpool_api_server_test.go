@@ -1156,3 +1156,28 @@ func TestFindBlockFoundResponseSurvivesTTLNotFoundDoesNot(t *testing.T) {
 		t.Error("not-found response must not be cached persistently")
 	}
 }
+
+// A bare P2SH32 CashAddr is 61 characters, not 42; it must still be treated
+// as an address, and canonicalised exactly as the daemon does.
+func TestCanonicalAuthUserP2SH32(t *testing.T) {
+	const bare = "pvch8mmxy0rtfrlarg7ucrxxfzds5pamg73h7370aa87d80gyhqxqaw3dsfwg"
+	for in, want := range map[string]string{
+		bare:                                   "bitcoincash:" + bare,
+		bare + ".rig1":                         "bitcoincash:" + bare,
+		strings.ToUpper(bare) + "_w2":          "bitcoincash:" + bare,
+		"bitcoincash:" + bare:                  "bitcoincash:" + bare,
+		"BITCOINCASH:" + strings.ToUpper(bare): "bitcoincash:" + bare,
+	} {
+		if got := canonicalAuthUser(in); got != want {
+			t.Errorf("canonicalAuthUser(%q) = %q, want %q", in, got, want)
+		}
+	}
+	if !looksLikeCashAddr(bare) {
+		t.Errorf("bare P2SH32 %q not recognised", bare)
+	}
+	for _, s := range []string{bare[:60], bare + "q", "1BpEi6DfDAUFd7GtittLSdBeYJvcoaVggu"} {
+		if looksLikeCashAddr(s) {
+			t.Errorf("%q recognised as a CashAddr", s)
+		}
+	}
+}

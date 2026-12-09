@@ -258,23 +258,29 @@ static uint64_t ref_polymod(const uint8_t *v, size_t len)
 	return c ^ 1;
 }
 
-static bool synth_cashaddr(char *out, size_t outsz, const char *prefix,
-			   uint8_t version, const uint8_t hash160[20])
+/* Encode any version byte with any hash length (up to 64 bytes), valid
+ * checksum included, so that payloads the decoder must refuse can be built
+ * with a checksum that would otherwise pass: a rejection then proves the
+ * version/size rule, not a checksum failure. */
+static bool synth_cashaddr_n(char *out, size_t outsz, const char *prefix,
+			     uint8_t version, const uint8_t *hash, size_t hash_len)
 {
-	uint8_t payload8[21];
-	uint8_t data5[40];
+	uint8_t payload8[1 + 64];
+	uint8_t data5[104];
 	size_t data5_len = 0;
 	uint32_t acc = 0;
 	int bits = 0;
 	size_t i, prefix_len, idx, pos;
-	uint8_t buf[1 + 20 + 40 + 8];
+	uint8_t buf[32 + 1 + 104 + 8];
 	uint64_t mod;
 	uint8_t checksum[8];
 
+	if (hash_len > 64)
+		return false;
 	payload8[0] = version;
-	memcpy(payload8 + 1, hash160, 20);
+	memcpy(payload8 + 1, hash, hash_len);
 
-	for (i = 0; i < sizeof(payload8); ++i) {
+	for (i = 0; i < 1 + hash_len; ++i) {
 		acc = (acc << 8) | payload8[i];
 		bits += 8;
 		while (bits >= 5) {
@@ -286,6 +292,8 @@ static bool synth_cashaddr(char *out, size_t outsz, const char *prefix,
 		data5[data5_len++] = (acc << (5 - bits)) & 0x1f;
 
 	prefix_len = strlen(prefix);
+	if (prefix_len > 32)
+		return false;
 	idx = 0;
 	for (i = 0; i < prefix_len; ++i)
 		buf[idx++] = ((uint8_t)prefix[i]) & 0x1f;
@@ -310,6 +318,28 @@ static bool synth_cashaddr(char *out, size_t outsz, const char *prefix,
 	for (i = 0; i < 8; ++i)
 		out[pos++] = TEST_CHARSET[checksum[i]];
 	out[pos] = '\0';
+	return true;
+}
+
+static bool synth_cashaddr(char *out, size_t outsz, const char *prefix,
+			   uint8_t version, const uint8_t hash160[20])
+{
+	return synth_cashaddr_n(out, outsz, prefix, version, hash160, 20);
+}
+
+static bool hex_to_bin(uint8_t *out, size_t outlen, const char *hex)
+{
+	size_t i;
+
+	if (strlen(hex) != outlen * 2)
+		return false;
+	for (i = 0; i < outlen; ++i) {
+		unsigned v;
+
+		if (sscanf(hex + 2 * i, "%2x", &v) != 1)
+			return false;
+		out[i] = (uint8_t)v;
+	}
 	return true;
 }
 
@@ -367,11 +397,97 @@ static const char *PRODUCTION_ADDRS[] = {
 };
 #define N_PROD (sizeof(PRODUCTION_ADDRS) / sizeof(PRODUCTION_ADDRS[0]))
 
+/* Vectors that must decode, with the hash they carry. The "spec" rows are
+ * copied verbatim from the CashAddr specification's "Larger Test Vectors"
+ * table. The mainnet and regtest P2SH32 rows are the spec's 32-byte payload
+ * encoded under those prefixes by an independent reference encoder that
+ * reproduces every row of that table. */
+typedef struct {
+	const char *cashaddr;
+	const char *prefix;
+	bool is_p2sh;
+	size_t hash_len;
+	const char *hash_hex;
+} sized_vector_t;
+
+#define SPEC_HASH20 "F5BF48B397DAE70BE82B3CCA4793F8EB2B6CDAC9"
+#define SPEC_HASH32 "3173EF6623C6B48FFD1A3DCC0CC6489B0A07BB47A37F47CFEF4FE69DE825C060"
+
+static const sized_vector_t ACCEPT_VECTORS[] = {
+	/* spec, 20 bytes */
+	{ "bitcoincash:qr6m7j9njldwwzlg9v7v53unlr4jkmx6eylep8ekg2", "bitcoincash", false, 20, SPEC_HASH20 },
+	{ "bchtest:pr6m7j9njldwwzlg9v7v53unlr4jkmx6eyvwc0uz5t", "bchtest", true, 20, SPEC_HASH20 },
+	{ "pref:pr6m7j9njldwwzlg9v7v53unlr4jkmx6ey65nvtks5", "pref", true, 20, SPEC_HASH20 },
+	/* spec, 32 bytes, P2SH32 */
+	{ "bchtest:pvch8mmxy0rtfrlarg7ucrxxfzds5pamg73h7370aa87d80gyhqxq7fqng6m6", "bchtest", true, 32, SPEC_HASH32 },
+	{ "pref:pvch8mmxy0rtfrlarg7ucrxxfzds5pamg73h7370aa87d80gyhqxq4k9m7qf9", "pref", true, 32, SPEC_HASH32 },
+	/* the spec's 32-byte payload as P2SH32 on mainnet and regtest */
+	{ "bitcoincash:pvch8mmxy0rtfrlarg7ucrxxfzds5pamg73h7370aa87d80gyhqxqaw3dsfwg", "bitcoincash", true, 32, SPEC_HASH32 },
+	{ "bchreg:pvch8mmxy0rtfrlarg7ucrxxfzds5pamg73h7370aa87d80gyhqxqtrje0dvj", "bchreg", true, 32, SPEC_HASH32 },
+};
+#define N_ACCEPT (sizeof(ACCEPT_VECTORS) / sizeof(ACCEPT_VECTORS[0]))
+
+/* Spec vectors with a valid checksum that must still be refused: every
+ * (type, size) pair other than P2PKH/160, P2SH/160 and P2SH/256. Includes
+ * the spec's 32-byte type-0 vector, a 32-byte P2PKH nothing can spend. */
+typedef struct {
+	const char *cashaddr;
+	const char *prefix;
+} reject_vector_t;
+
+static const reject_vector_t REJECT_VECTORS[] = {
+	{ "prefix:0r6m7j9njldwwzlg9v7v53unlr4jkmx6ey3qnjwsrf", "prefix" },
+	{ "bitcoincash:q9adhakpwzztepkpwp5z0dq62m6u5v5xtyj7j3h2ws4mr9g0", "bitcoincash" },
+	{ "bchtest:p9adhakpwzztepkpwp5z0dq62m6u5v5xtyj7j3h2u94tsynr", "bchtest" },
+	{ "pref:p9adhakpwzztepkpwp5z0dq62m6u5v5xtyj7j3h2khlwwk5v", "pref" },
+	{ "prefix:09adhakpwzztepkpwp5z0dq62m6u5v5xtyj7j3h2p29kc2lp", "prefix" },
+	{ "bitcoincash:qgagf7w02x4wnz3mkwnchut2vxphjzccwxgjvvjmlsxqwkcw59jxxuz", "bitcoincash" },
+	{ "bchtest:pgagf7w02x4wnz3mkwnchut2vxphjzccwxgjvvjmlsxqwkcvs7md7wt", "bchtest" },
+	{ "pref:pgagf7w02x4wnz3mkwnchut2vxphjzccwxgjvvjmlsxqwkcrsr6gzkn", "pref" },
+	{ "prefix:0gagf7w02x4wnz3mkwnchut2vxphjzccwxgjvvjmlsxqwkc5djw8s9g", "prefix" },
+	{ "bitcoincash:qvch8mmxy0rtfrlarg7ucrxxfzds5pamg73h7370aa87d80gyhqxq5nlegake", "bitcoincash" },
+	{ "prefix:0vch8mmxy0rtfrlarg7ucrxxfzds5pamg73h7370aa87d80gyhqxqsh6jgp6w", "prefix" },
+	{ "bitcoincash:qnq8zwpj8cq05n7pytfmskuk9r4gzzel8qtsvwz79zdskftrzxtar994cgutavfklv39gr3uvz", "bitcoincash" },
+	{ "bchtest:pnq8zwpj8cq05n7pytfmskuk9r4gzzel8qtsvwz79zdskftrzxtar994cgutavfklvmgm6ynej", "bchtest" },
+	{ "bitcoincash:qh3krj5607v3qlqh5c3wq3lrw3wnuxw0sp8dv0zugrrt5a3kj6ucysfz8kxwv2k53krr7n933jfsunqex2w82sl", "bitcoincash" },
+	{ "bchtest:ph3krj5607v3qlqh5c3wq3lrw3wnuxw0sp8dv0zugrrt5a3kj6ucysfz8kxwv2k53krr7n933jfsunqnzf7mt6x", "bchtest" },
+	{ "bitcoincash:qmvl5lzvdm6km38lgga64ek5jhdl7e3aqd9895wu04fvhlnare5937w4ywkq57juxsrhvw8ym5d8qx7sz7zz0zvcypqscw8jd03f", "bitcoincash" },
+	{ "bchtest:pmvl5lzvdm6km38lgga64ek5jhdl7e3aqd9895wu04fvhlnare5937w4ywkq57juxsrhvw8ym5d8qx7sz7zz0zvcypqs6kgdsg2g", "bchtest" },
+	{ "bitcoincash:qlg0x333p4238k0qrc5ej7rzfw5g8e4a4r6vvzyrcy8j3s5k0en7calvclhw46hudk5flttj6ydvjc0pv3nchp52amk97tqa5zygg96mtky5sv5w", "bitcoincash" },
+	{ "bchtest:plg0x333p4238k0qrc5ej7rzfw5g8e4a4r6vvzyrcy8j3s5k0en7calvclhw46hudk5flttj6ydvjc0pv3nchp52amk97tqa5zygg96mc773cwez", "bchtest" },
+};
+#define N_REJECT (sizeof(REJECT_VECTORS) / sizeof(REJECT_VECTORS[0]))
+
+/* Does s carry a valid CashAddr checksum for its own prefix? Independent of
+ * the decoder, so a refusal below is shown to come from the version rule. */
+static bool ref_checksum_ok(const char *s)
+{
+	uint8_t v[256];
+	size_t idx = 0;
+	const char *sep = strchr(s, ':'), *p;
+
+	if (!sep || strlen(s) >= sizeof(v))
+		return false;
+	for (p = s; p < sep; ++p)
+		v[idx++] = ((uint8_t)*p) & 0x1f;
+	v[idx++] = 0;
+	for (p = sep + 1; *p; ++p) {
+		const char *k = strchr(TEST_CHARSET, tolower((unsigned char)*p));
+
+		if (!k)
+			return false;
+		v[idx++] = (uint8_t)(k - TEST_CHARSET);
+	}
+	return ref_polymod(v, idx) == 0;
+}
+
 int main(void)
 {
 	size_t i;
 	uint8_t expect_hash160[20];
-	uint8_t got_hash160[20];
+	/* Sized for the largest hash the decoder may write */
+	uint8_t got_hash160[CASHADDR_HASH_MAX];
+	size_t got_len = 0;
 	bool is_p2sh;
 	char desc[256];
 	char buf[128];
@@ -390,8 +506,8 @@ int main(void)
 		is_p2sh = true;
 		memset(got_hash160, 0, sizeof(got_hash160));
 		snprintf(desc, sizeof(desc), "valid prefixed: %s decodes and matches legacy twin", v->cashaddr);
-		check(cashaddr_decode_checked(v->cashaddr, "bitcoincash", got_hash160, &is_p2sh) &&
-		      !is_p2sh &&
+		check(cashaddr_decode_checked(v->cashaddr, "bitcoincash", got_hash160, &got_len, &is_p2sh) &&
+		      !is_p2sh && got_len == 20 &&
 		      memcmp(got_hash160, expect_hash160, 20) == 0,
 		      desc);
 
@@ -401,8 +517,8 @@ int main(void)
 			is_p2sh = true;
 			memset(got_hash160, 0, sizeof(got_hash160));
 			snprintf(desc, sizeof(desc), "valid prefixless: %s decodes and matches legacy twin", sep + 1);
-			check(cashaddr_decode_checked(sep + 1, "bitcoincash", got_hash160, &is_p2sh) &&
-			      !is_p2sh &&
+			check(cashaddr_decode_checked(sep + 1, "bitcoincash", got_hash160, &got_len, &is_p2sh) &&
+			      !is_p2sh && got_len == 20 &&
 			      memcmp(got_hash160, expect_hash160, 20) == 0,
 			      desc);
 		}
@@ -415,8 +531,8 @@ int main(void)
 			is_p2sh = true;
 			memset(got_hash160, 0, sizeof(got_hash160));
 			snprintf(desc, sizeof(desc), "valid uppercase prefixed: %s decodes and matches legacy twin", buf);
-			check(cashaddr_decode_checked(buf, "bitcoincash", got_hash160, &is_p2sh) &&
-			      !is_p2sh &&
+			check(cashaddr_decode_checked(buf, "bitcoincash", got_hash160, &got_len, &is_p2sh) &&
+			      !is_p2sh && got_len == 20 &&
 			      memcmp(got_hash160, expect_hash160, 20) == 0,
 			      desc);
 		}
@@ -430,8 +546,8 @@ int main(void)
 			is_p2sh = true;
 			memset(got_hash160, 0, sizeof(got_hash160));
 			snprintf(desc, sizeof(desc), "valid uppercase prefixless: %s decodes and matches legacy twin", buf);
-			check(cashaddr_decode_checked(buf, "bitcoincash", got_hash160, &is_p2sh) &&
-			      !is_p2sh &&
+			check(cashaddr_decode_checked(buf, "bitcoincash", got_hash160, &got_len, &is_p2sh) &&
+			      !is_p2sh && got_len == 20 &&
 			      memcmp(got_hash160, expect_hash160, 20) == 0,
 			      desc);
 		}
@@ -442,7 +558,7 @@ int main(void)
 		is_p2sh = true;
 		memset(got_hash160, 0, sizeof(got_hash160));
 		snprintf(desc, sizeof(desc), "production address decodes as P2PKH: %s", PRODUCTION_ADDRS[i]);
-		check(cashaddr_decode_checked(PRODUCTION_ADDRS[i], "bitcoincash", got_hash160, &is_p2sh) && !is_p2sh, desc);
+		check(cashaddr_decode_checked(PRODUCTION_ADDRS[i], "bitcoincash", got_hash160, &got_len, &is_p2sh) && !is_p2sh, desc);
 	}
 
 	/* ---- invalid: one-character payload typo (checksum failure) ---- */
@@ -455,14 +571,14 @@ int main(void)
 		flip_char_at(buf, sep_off + 1); /* first payload char */
 		is_p2sh = false;
 		snprintf(desc, sizeof(desc), "typo in payload rejected: %s", buf);
-		check(!cashaddr_decode_checked(buf, "bitcoincash", got_hash160, &is_p2sh), desc);
+		check(!cashaddr_decode_checked(buf, "bitcoincash", got_hash160, &got_len, &is_p2sh), desc);
 
 		/* last character changed (last checksum symbol) */
 		strncpy(buf2, VALID_VECTORS[i].cashaddr, sizeof(buf2) - 1);
 		buf2[sizeof(buf2) - 1] = '\0';
 		flip_char_at(buf2, strlen(buf2) - 1);
 		snprintf(desc, sizeof(desc), "typo in last character rejected: %s", buf2);
-		check(!cashaddr_decode_checked(buf2, "bitcoincash", got_hash160, &is_p2sh), desc);
+		check(!cashaddr_decode_checked(buf2, "bitcoincash", got_hash160, &got_len, &is_p2sh), desc);
 	}
 
 	/* ---- invalid: mixed case ---- */
@@ -470,8 +586,8 @@ int main(void)
 		const char *a = "Bitcoincash:qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6a";
 		const char *b = "bitcoincash:Qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6a";
 
-		check(!cashaddr_decode_checked(a, "bitcoincash", got_hash160, &is_p2sh), "mixed case prefix rejected");
-		check(!cashaddr_decode_checked(b, "bitcoincash", got_hash160, &is_p2sh), "mixed case payload rejected");
+		check(!cashaddr_decode_checked(a, "bitcoincash", got_hash160, &got_len, &is_p2sh), "mixed case prefix rejected");
+		check(!cashaddr_decode_checked(b, "bitcoincash", got_hash160, &got_len, &is_p2sh), "mixed case payload rejected");
 	}
 
 	/* ---- invalid: wrong prefix (string mismatch, prefixed input) ---- */
@@ -479,10 +595,10 @@ int main(void)
 		const char *sep = strchr(VALID_VECTORS[0].cashaddr, ':');
 
 		snprintf(buf, sizeof(buf), "bchtest:%s", sep + 1);
-		check(!cashaddr_decode_checked(buf, "bitcoincash", got_hash160, &is_p2sh), "bchtest: prefix on mainnet payload rejected");
+		check(!cashaddr_decode_checked(buf, "bitcoincash", got_hash160, &got_len, &is_p2sh), "bchtest: prefix on mainnet payload rejected");
 
 		snprintf(buf, sizeof(buf), "dogecoin:%s", sep + 1);
-		check(!cashaddr_decode_checked(buf, "bitcoincash", got_hash160, &is_p2sh), "dogecoin: prefix rejected");
+		check(!cashaddr_decode_checked(buf, "bitcoincash", got_hash160, &got_len, &is_p2sh), "dogecoin: prefix rejected");
 	}
 
 	/* ---- invalid: genuinely valid bchtest checksum tested against
@@ -497,17 +613,17 @@ int main(void)
 		check(synth_cashaddr(synth, sizeof(synth), "bchtest", 0x00, hash160_zero),
 		      "internal: synthesized valid bchtest address");
 
-		check(!cashaddr_decode_checked(synth, "bitcoincash", got_hash160, &is_p2sh),
+		check(!cashaddr_decode_checked(synth, "bitcoincash", got_hash160, &got_len, &is_p2sh),
 		      "valid bchtest address rejected against expected_prefix bitcoincash (prefixed)");
 
 		psep = strchr(synth, ':');
 		strncpy(synth_prefixless, psep + 1, sizeof(synth_prefixless) - 1);
 		synth_prefixless[sizeof(synth_prefixless) - 1] = '\0';
-		check(!cashaddr_decode_checked(synth_prefixless, "bitcoincash", got_hash160, &is_p2sh),
+		check(!cashaddr_decode_checked(synth_prefixless, "bitcoincash", got_hash160, &got_len, &is_p2sh),
 		      "valid bchtest payload (prefixless) rejected against expected_prefix bitcoincash via checksum");
 
 		/* sanity: the synthesized address is genuinely valid for its own network */
-		check(cashaddr_decode_checked(synth, "bchtest", got_hash160, &is_p2sh) && !is_p2sh &&
+		check(cashaddr_decode_checked(synth, "bchtest", got_hash160, &got_len, &is_p2sh) && !is_p2sh &&
 		      memcmp(got_hash160, hash160_zero, 20) == 0,
 		      "internal: synthesized bchtest address decodes correctly against its own prefix");
 	}
@@ -520,11 +636,11 @@ int main(void)
 		strncpy(buf, sep + 1, plen - 4);
 		buf[plen - 4] = '\0';
 		snprintf(desc, sizeof(desc), "truncated payload rejected: %s", buf);
-		check(!cashaddr_decode_checked(buf, "bitcoincash", got_hash160, &is_p2sh), desc);
+		check(!cashaddr_decode_checked(buf, "bitcoincash", got_hash160, &got_len, &is_p2sh), desc);
 	}
 
 	/* ---- invalid: empty string ---- */
-	check(!cashaddr_decode_checked("", "bitcoincash", got_hash160, &is_p2sh), "empty string rejected");
+	check(!cashaddr_decode_checked("", "bitcoincash", got_hash160, &got_len, &is_p2sh), "empty string rejected");
 
 	/* ---- invalid: charset violations ---- */
 	{
@@ -538,7 +654,7 @@ int main(void)
 			buf[sizeof(buf) - 1] = '\0';
 			buf[0] = bad_chars[ci];
 			snprintf(desc, sizeof(desc), "invalid charset char '%c' rejected: %s", bad_chars[ci], buf);
-			check(!cashaddr_decode_checked(buf, "bitcoincash", got_hash160, &is_p2sh), desc);
+			check(!cashaddr_decode_checked(buf, "bitcoincash", got_hash160, &got_len, &is_p2sh), desc);
 		}
 	}
 
@@ -566,14 +682,147 @@ int main(void)
 			buf[sizeof(buf) - 1] = '\0';
 			buf[0] = (char)(unsigned char)b;
 			snprintf(desc, sizeof(desc), "non-ASCII byte %02x rejected without reading past CHARSET_REV", b);
-			check(!cashaddr_decode_checked(buf, "bitcoincash", got_hash160, &is_p2sh), desc);
+			check(!cashaddr_decode_checked(buf, "bitcoincash", got_hash160, &got_len, &is_p2sh), desc);
 		}
 		/* Also with the prefix present, which takes the other branch
 		 * through the separator handling. */
 		snprintf(buf2, sizeof(buf2), "bitcoincash:%s", strchr(VALID_VECTORS[0].cashaddr, ':') + 1);
 		buf2[12] = (char)0xff;
-		check(!cashaddr_decode_checked(buf2, "bitcoincash", got_hash160, &is_p2sh),
+		check(!cashaddr_decode_checked(buf2, "bitcoincash", got_hash160, &got_len, &is_p2sh),
 		      "non-ASCII byte in a prefixed address rejected");
+	}
+
+	/* ---- accepted sized vectors: P2PKH/P2SH 20 bytes and P2SH32 ---- */
+	for (i = 0; i < N_ACCEPT; ++i) {
+		const sized_vector_t *v = &ACCEPT_VECTORS[i];
+		uint8_t want[CASHADDR_HASH_MAX];
+		const char *sep = strchr(v->cashaddr, ':');
+		const char *forms[3];
+		char upper[160];
+		size_t f;
+
+		if (!hex_to_bin(want, v->hash_len, v->hash_hex)) {
+			check(false, "internal: bad hash hex in ACCEPT_VECTORS");
+			continue;
+		}
+		snprintf(upper, sizeof(upper), "%s", v->cashaddr);
+		to_upper_str(upper);
+		forms[0] = v->cashaddr;
+		forms[1] = sep + 1;
+		forms[2] = upper;
+		for (f = 0; f < 3; ++f) {
+			memset(got_hash160, 0, sizeof(got_hash160));
+			got_len = 0;
+			is_p2sh = !v->is_p2sh;
+			snprintf(desc, sizeof(desc), "accepted: %s decodes to its %zu byte %s hash",
+				 forms[f], v->hash_len, v->is_p2sh ? "P2SH" : "P2PKH");
+			check(cashaddr_decode_checked(forms[f], v->prefix, got_hash160, &got_len, &is_p2sh) &&
+			      is_p2sh == v->is_p2sh && got_len == v->hash_len &&
+			      memcmp(got_hash160, want, v->hash_len) == 0,
+			      desc);
+		}
+
+		/* The encoder reproduces the exact string */
+		{
+			char enc[160];
+
+			snprintf(desc, sizeof(desc), "encoder reproduces %s", v->cashaddr);
+			check(cashaddr_encode(enc, sizeof(enc), v->prefix, v->is_p2sh, want, v->hash_len) &&
+			      strcmp(enc, v->cashaddr) == 0, desc);
+		}
+
+		/* One flipped payload character breaks the checksum */
+		snprintf(buf, sizeof(buf), "%s", v->cashaddr);
+		flip_char_at(buf, (size_t)(sep - v->cashaddr) + 5);
+		snprintf(desc, sizeof(desc), "typo in sized vector rejected: %s", buf);
+		check(!cashaddr_decode_checked(buf, v->prefix, got_hash160, &got_len, &is_p2sh), desc);
+	}
+
+	/* A P2SH32 address is refused on another network */
+	check(!cashaddr_decode_checked(ACCEPT_VECTORS[5].cashaddr, "bchreg", got_hash160, &got_len, &is_p2sh),
+	      "mainnet P2SH32 rejected against expected_prefix bchreg");
+	check(!cashaddr_decode_checked(strchr(ACCEPT_VECTORS[6].cashaddr, ':') + 1, "bitcoincash",
+				       got_hash160, &got_len, &is_p2sh),
+	      "bare regtest P2SH32 rejected against expected_prefix bitcoincash via checksum");
+
+	/* ---- refused spec vectors: valid checksum, unsupported type or size ---- */
+	for (i = 0; i < N_REJECT; ++i) {
+		const reject_vector_t *v = &REJECT_VECTORS[i];
+
+		snprintf(desc, sizeof(desc), "internal: spec vector carries a valid checksum: %s", v->cashaddr);
+		check(ref_checksum_ok(v->cashaddr), desc);
+		got_len = 0;
+		snprintf(desc, sizeof(desc), "unsupported type/size rejected: %s", v->cashaddr);
+		check(!cashaddr_decode_checked(v->cashaddr, v->prefix, got_hash160, &got_len, &is_p2sh) &&
+		      got_len == 0, desc);
+	}
+
+	/* ---- size bits that disagree with the payload, valid checksum ---- */
+	{
+		static const struct {
+			uint8_t version;
+			size_t hash_len;
+			const char *what;
+		} mismatch[] = {
+			{ 0x0b, 20, "P2SH claiming 256 bits with a 20 byte hash" },
+			{ 0x03, 20, "P2PKH claiming 256 bits with a 20 byte hash" },
+			{ 0x09, 20, "P2SH claiming 192 bits with a 20 byte hash" },
+			{ 0x08, 32, "P2SH claiming 160 bits with a 32 byte hash" },
+			{ 0x00, 32, "P2PKH claiming 160 bits with a 32 byte hash" },
+			{ 0x03, 32, "P2PKH with a 32 byte hash" },
+			{ 0x0c, 32, "P2SH claiming 320 bits with a 32 byte hash" },
+			{ 0x13, 32, "type 2 with a 32 byte hash" },
+			{ 0x8b, 32, "P2SH32 with the reserved bit set" },
+		};
+		uint8_t h32[32];
+		char synth[160];
+		size_t m;
+
+		hex_to_bin(h32, 32, SPEC_HASH32);
+		for (m = 0; m < sizeof(mismatch) / sizeof(mismatch[0]); ++m) {
+			check(synth_cashaddr_n(synth, sizeof(synth), "bitcoincash", mismatch[m].version,
+					       h32, mismatch[m].hash_len),
+			      "internal: synthesized mismatched address");
+			got_len = 0;
+			snprintf(desc, sizeof(desc), "rejected: %s (%s)", mismatch[m].what, synth);
+			check(!cashaddr_decode_checked(synth, "bitcoincash", got_hash160, &got_len, &is_p2sh) &&
+			      got_len == 0, desc);
+			snprintf(desc, sizeof(desc), "rejected bare: %s", mismatch[m].what);
+			check(!cashaddr_decode_checked(strchr(synth, ':') + 1, "bitcoincash", got_hash160,
+						       &got_len, &is_p2sh), desc);
+		}
+
+		/* The same synthesizer with the right version gives the vector above */
+		check(synth_cashaddr_n(synth, sizeof(synth), "bitcoincash", 0x0b, h32, 32) &&
+		      strcmp(synth, ACCEPT_VECTORS[5].cashaddr) == 0,
+		      "internal: synthesizer matches the mainnet P2SH32 vector");
+	}
+
+	/* ---- encoder refuses what the decoder refuses ---- */
+	{
+		uint8_t h32[32], h24[24] = { 0 };
+		char enc[160];
+
+		hex_to_bin(h32, 32, SPEC_HASH32);
+		check(!cashaddr_encode(enc, sizeof(enc), "bitcoincash", false, h32, 32),
+		      "encoder refuses a 32 byte P2PKH");
+		check(!cashaddr_encode(enc, sizeof(enc), "bitcoincash", true, h24, 24),
+		      "encoder refuses a 24 byte hash");
+		check(!cashaddr_encode(enc, 73, "bitcoincash", true, h32, 32),
+		      "encoder refuses an output buffer one byte short");
+		check(cashaddr_encode(enc, 74, "bitcoincash", true, h32, 32) && strlen(enc) == 73,
+		      "encoder fits a prefixed P2SH32 in exactly 74 bytes");
+	}
+
+	/* ---- encoder round-trips the spec's legacy translation table ---- */
+	for (i = 0; i < N_VALID; ++i) {
+		char enc[160];
+
+		if (!legacy_address_to_hash160(VALID_VECTORS[i].legacy, expect_hash160))
+			continue;
+		snprintf(desc, sizeof(desc), "encoder reproduces %s from its legacy twin", VALID_VECTORS[i].cashaddr);
+		check(cashaddr_encode(enc, sizeof(enc), "bitcoincash", false, expect_hash160, 20) &&
+		      strcmp(enc, VALID_VECTORS[i].cashaddr) == 0, desc);
 	}
 
 	printf("\n%d/%d tests passed\n", tests_run - tests_failed, tests_run);

@@ -7,18 +7,32 @@
 # This closes that.
 #
 # Deliberately split from release-gate.yml rather than merged into it, because
-# the two answer different questions on different hardware:
+# the two answer different questions:
 #
-#   this file          every PR      build + unit + Go        ~3 min, GitHub-hosted
-#   release-gate.yml   release tags  + the regtest money gate  ~25 min, GitHub-hosted
+#   this file          every PR      build + unit + Go + Stratum V2 e2e
+#                                    (+ the V1 money gate on cashstratum/dev)
+#   release-gate.yml   release tags  build + unit + Go + the regtest money gate
 #
-# WHY THE E2E IS NOT HERE. It was measured on a GitHub-hosted runner on
+# WHERE JOBS RUN. Every job picks its runner from the repository:
+#
+#   cashstratum/dev        the project's self-hosted runners, by label:
+#                            cs-ci        build and unit jobs (any runner)
+#                            bch-regtest  the V1 money gate (one runner only)
+#                            cs-sv2-e2e   the Stratum V2 e2e (one runner only)
+#   any other repository   GitHub-hosted, on the same image as before
+#
+# bch-regtest and cs-sv2-e2e each sit on exactly one runner, so two money
+# gates, or two Stratum V2 e2e runs, never overlap on their fixed ports.
+# Self-hosted runners have no sudo and come with every package preinstalled,
+# so apt steps and the BCHN download run on GitHub-hosted runners only. A
+# pull request on the public repository never reaches a self-hosted runner.
+#
+# WHY THE V1 E2E IS NOT ON GITHUB-HOSTED RUNNERS. It was measured there on
 # 2026-09-05: the step ran 28m20s and was killed by the 30-minute job timeout.
-# The same script finishes in 4-6 minutes on the self-hosted runner. The e2e
-# mines real regtest blocks with a CPU miner, and a hosted runner has 2-4 cores
-# against the self-hosted runner's 36 -- it is starved, not broken. Putting it
-# here would make every PR wait half an hour and then fail. It runs on the
-# self-hosted runner instead; see the `e2e` job.
+# The same script finishes in 4-6 minutes on a self-hosted runner. The e2e
+# mines real regtest blocks with a CPU miner, and a 2-4 core hosted runner is
+# starved, not broken. It runs only on the `bch-regtest` runner; see the `e2e`
+# job.
 
 name: PR gate
 
@@ -35,17 +49,33 @@ concurrency:
   group: pr-gate-${{ github.ref }}
   cancel-in-progress: true
 
+# The BCHN release every regtest job runs against. The hosted jobs download it
+# and check this sha256 of bitcoin-cash-node-<version>-x86_64-linux-gnu.tar.gz
+# (the release asset); the self-hosted runner keeps each version installed side
+# by side under /opt/bchn-<version>, so changing the pin selects the binary.
+env:
+  BCHN_VERSION: '29.2.0'
+  BCHN_SHA256: '23bbe9ff749136a9b832a2a59023ce76a5391322c1ea2f4f24b5b91f035081bc'
+
 jobs:
   build-and-unit:
     name: Build, unit tests, API tests
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.repository == 'cashstratum/dev' && fromJSON('["self-hosted","cs-ci"]') || 'ubuntu-latest' }}
     timeout-minutes: 15
 
     steps:
+      # persist-credentials: false on every checkout. actions/checkout would
+      # otherwise write the job's GITHUB_TOKEN into .git/config, and a
+      # self-hosted runner's _work directory outlives the job. Nothing here
+      # pushes.
       - name: Check out the PR merge commit
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
+      # Self-hosted runners have no sudo; their packages are preinstalled.
       - name: Install build dependencies
+        if: runner.environment == 'github-hosted'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -99,18 +129,87 @@ jobs:
         run: go test -mod=vendor ./...
         working-directory: api
 
+  # Runs everywhere, including the public repo and fork PRs: no secrets, no
+  # network beyond apt and the submodule fetch. GitHub-hosted outside
+  # cashstratum/dev. The public export flattens
+  # src/secp256k1 into plain files, and a flattened .gitignore once dropped
+  # autotools-aux/m4/bitcoin_secp.m4, which the bundled library's autogen.sh
+  # needs. `./configure --enable-sv2` only tests for two headers, so the loss
+  # surfaced late, inside `make`. This job fails early and by name instead.
+  sv2-build:
+    name: Stratum V2 build and unit tests
+    runs-on: ${{ github.repository == 'cashstratum/dev' && fromJSON('["self-hosted","cs-ci"]') || 'ubuntu-24.04' }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+
+    steps:
+      # No `submodules:` here: a flattened tree (the public export) already has
+      # the files, and asking checkout to init a submodule that is not one fails.
+      - name: Check out the PR merge commit
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Fetch the secp256k1 submodule when it is one
+        run: |
+          set -euo pipefail
+          if git ls-files -s -- src/secp256k1 | grep -q '^160000 '; then
+            git submodule update --init --depth 1 src/secp256k1
+          fi
+
+      - name: Bundled secp256k1 is complete
+        run: |
+          set -eu
+          for f in \
+            src/secp256k1/autogen.sh \
+            src/secp256k1/include/secp256k1_ellswift.h \
+            src/secp256k1/include/secp256k1_schnorrsig.h \
+            src/secp256k1/autotools-aux/m4/bitcoin_secp.m4; do
+            if [ ! -f "$f" ]; then
+              echo "::error file=$f::missing. src/secp256k1 must be complete for --enable-sv2; if this is the public tree, the export dropped it (check ignore rules in the flattened secp256k1 files)"
+              exit 1
+            fi
+          done
+
+      - name: Install build dependencies
+        if: runner.environment == 'github-hosted'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential autoconf automake libtool pkg-config \
+            libssl-dev libzmq3-dev libsodium-dev
+
+      - name: Build with Stratum V2
+        run: |
+          set -euo pipefail
+          ./autogen.sh
+          ./configure --enable-sv2 2>&1 | tee configure.out
+          # In `auto` mode a missing dependency silently turns SV2 off, so the
+          # summary line is asserted rather than trusted.
+          grep -q 'SV2 (Stratum V2).....: yes' configure.out
+          make -j"$(nproc)"
+
+      - name: Unit tests
+        run: make -C test check
+
+      - name: Show test logs on failure
+        if: failure()
+        run: |
+          for f in test/test-suite.log test/*.log; do
+            [ -f "$f" ] && { echo "===== $f ====="; cat "$f"; }
+          done || true
+
   sv2-interop:
     name: Stratum V2 build, unit and interop tests
-    # Pinned: `ubuntu-latest` moves to 26.04 in November 2026, and the
-    # toolchain versions on the image are what this job depends on.
-    runs-on: ubuntu-24.04
+    # Self-hosted `cs-ci` on cashstratum/dev, where cargo and rustc are
+    # installed on every runner. The hosted fallback is pinned: `ubuntu-latest`
+    # moves to 26.04 in November 2026, and the toolchain versions on the image
+    # are what this job depends on.
+    runs-on: ${{ github.repository == 'cashstratum/dev' && fromJSON('["self-hosted","cs-ci"]') || 'ubuntu-24.04' }}
     timeout-minutes: 15
     # The interop test fetches crates from crates.io at test time, so forks of
-    # the public export do not inherit this job unless they opt in. Hosted
-    # rather than self-hosted: cargo and rustup are preinstalled on the image
-    # (about 2 minutes end to end), and cargo is not on the `bch-regtest`
-    # runner -- sending it there would also queue, which is that runner's
-    # documented failure mode.
+    # the public export do not inherit this job unless they opt in.
     if: github.repository == 'cashstratum/dev' && github.event.pull_request.draft == false
 
     steps:
@@ -119,8 +218,10 @@ jobs:
         with:
           # src/secp256k1 is a submodule and --enable-sv2 is fatal without it.
           submodules: true
+          persist-credentials: false
 
       - name: Install build dependencies
+        if: runner.environment == 'github-hosted'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -157,10 +258,164 @@ jobs:
             [ -f "$f" ] && { echo "===== $f ====="; cat "$f"; }
           done || true
 
+  sv2-e2e:
+    name: Stratum V2 regtest end-to-end
+    # Unguarded on purpose: outside cashstratum/dev it uses nothing but the
+    # hosted runner image and downloads, so it is safe for fork PRs and runs
+    # on the public repo too, with the `hosted` profile. On cashstratum/dev it
+    # runs the `full` profile on the one runner labelled `cs-sv2-e2e`, which
+    # keeps its fixed ports (3346/3347, RPC 18743, P2P 18744) to itself.
+    # Pinned hosted image: the toolchain on it is part of what this job
+    # depends on.
+    #
+    # CAUTION: if no runner carrying `cs-sv2-e2e` is online, this job does
+    # NOT skip on cashstratum/dev -- it QUEUES, for up to 24 hours, and
+    # `timeout-minutes` does not help because that clock only starts once a
+    # job is picked up. If that runner is ever decommissioned, move this job
+    # in the same change.
+    runs-on: ${{ github.repository == 'cashstratum/dev' && fromJSON('["self-hosted","cs-sv2-e2e"]') || 'ubuntu-24.04' }}
+    # Draft PRs on cashstratum/dev skip the full profile, like the money gate;
+    # everywhere else this is always true.
+    if: github.repository != 'cashstratum/dev' || github.event.pull_request.draft == false
+    # Hosted budget: build + setup (~5 min) + the block 1 cap
+    # (E2E_HOSTED_BLOCK_TIMEOUT, 35 min) + negatives and teardown (~2 min) =
+    # ~42 min, under 50. A slow block then fails with the script's own log dump
+    # instead of a job cancel. The hosted profile exists because each block
+    # costs ~2^32 hashes at the SV2 difficulty-1 floor, and a 2-core hosted
+    # runner hashes slowly. Self-hosted: build ~1 min plus the full profile,
+    # which has its own 25 min step limit.
+    timeout-minutes: 50
+    permissions:
+      contents: read
+
+    steps:
+      - name: Check out the PR merge commit
+        uses: actions/checkout@v4
+        with:
+          # src/secp256k1 is a submodule and --enable-sv2 is fatal without it.
+          submodules: true
+          persist-credentials: false
+
+      - name: Install build dependencies
+        if: runner.environment == 'github-hosted'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential autoconf automake libtool pkg-config \
+            libssl-dev libzmq3-dev libsodium-dev jq curl ca-certificates
+
+      - name: Build with Stratum V2
+        run: |
+          set -euo pipefail
+          ./autogen.sh
+          ./configure --enable-sv2 2>&1 | tee configure.out
+          # In `auto` mode a missing dependency silently turns SV2 off, so the
+          # summary line is asserted rather than trusted.
+          grep -q 'SV2 (Stratum V2).....: yes' configure.out
+          make -j"$(nproc)"
+
+      # Self-hosted runners keep each BCHN version under /opt/bchn-<version>.
+      - name: Cache Bitcoin Cash Node
+        if: runner.environment == 'github-hosted'
+        id: cache-bchn
+        uses: actions/cache@v4
+        with:
+          path: ~/bchn
+          key: bchn-${{ env.BCHN_VERSION }}-${{ env.BCHN_SHA256 }}
+
+      - name: Download Bitcoin Cash Node
+        if: runner.environment == 'github-hosted' && steps.cache-bchn.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p ~/bchn
+          url="https://github.com/bitcoin-cash-node/bitcoin-cash-node/releases/download/v${BCHN_VERSION}/bitcoin-cash-node-${BCHN_VERSION}-x86_64-linux-gnu.tar.gz"
+          curl -fsSL --retry 3 --retry-delay 5 "$url" -o /tmp/bchn.tar.gz
+          echo "$BCHN_SHA256  /tmp/bchn.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/bchn.tar.gz -C ~/bchn --strip-components=1
+          rm -f /tmp/bchn.tar.gz
+
+      - name: Stratum V2 end-to-end
+        if: runner.environment == 'github-hosted'
+        env:
+          SV2_E2E_PROFILE: hosted
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/bchn/bin:$PATH"
+          command -v bitcoind >/dev/null || { echo "::error::bitcoind not found"; exit 1; }
+          chmod +x testing/minerd testing/sv2-regtest-e2e.sh
+          # exit 0 = all assertions passed, 1 = an assertion FAILed,
+          # 2 = missing prerequisites (a gate failure here)
+          ./testing/sv2-regtest-e2e.sh
+
+      # The script's own ceilings (4 cores: 660 s per block, 900 s for the
+      # standard channel client) add up to ~43 min if every wait runs to its
+      # cap. The measured full-profile run is ~6 min on an idle runner, but the
+      # runners share one host with the money gate and manual runs, and a run
+      # under that load has taken 15.5 min. A 25 min limit still fails a stuck
+      # run here, with its logs collected, rather than on the job clock. The translator tarball is cached under ~/.cache/cashstratum-sv2
+      # (sha256 re-verified on every use), so only the first run downloads it.
+      - name: Stratum V2 end-to-end (full profile)
+        if: runner.environment == 'self-hosted'
+        timeout-minutes: 25
+        env:
+          SV2_E2E_PROFILE: full
+        run: |
+          set -euo pipefail
+          # /opt/bchn-<version>: the runner user needs a world-readable
+          # install, and BCHN_VERSION picks the binary.
+          export PATH="/opt/bchn-${BCHN_VERSION}/bin:$PATH"
+          command -v bitcoind >/dev/null || { echo "::error::bitcoind not found on the runner"; exit 1; }
+          chmod +x testing/minerd testing/sv2-regtest-e2e.sh
+          # The work directory goes under this job's own temp dir, so the
+          # failure step below collects only this run's logs on a shared box.
+          export TMPDIR="$RUNNER_TEMP"
+          # exit 0 = all assertions passed, 1 = an assertion FAILed,
+          # 2 = missing prerequisites (a gate failure here)
+          ./testing/sv2-regtest-e2e.sh
+
+      - name: Collect Stratum V2 logs on failure
+        if: failure() && runner.environment == 'self-hosted'
+        run: |
+          out="$RUNNER_TEMP/sv2-e2e-logs"
+          rm -rf "$out" && mkdir -p "$out"
+          # The script preserves its workdir on failure.
+          for d in "$RUNNER_TEMP"/cashstratum-sv2-e2e.*; do
+            [ -d "$d" ] || continue
+            mkdir -p "$out/$(basename "$d")"
+            cp -r "$d"/logs "$out/$(basename "$d")/" 2>/dev/null || true
+            cp "$d"/*.log "$d"/*.conf "$d"/*.toml "$out/$(basename "$d")/" 2>/dev/null || true
+          done
+          # Tarred because upload-artifact refuses paths containing a colon,
+          # and per-user stat files are named after the miner's address.
+          tar -czf "$RUNNER_TEMP/sv2-e2e-logs.tar.gz" -C "$RUNNER_TEMP" sv2-e2e-logs
+          ls -l "$RUNNER_TEMP/sv2-e2e-logs.tar.gz"
+
+      - name: Upload Stratum V2 failure logs
+        if: failure() && runner.environment == 'self-hosted'
+        uses: actions/upload-artifact@v4
+        with:
+          name: sv2-e2e-logs-${{ github.sha }}
+          path: ${{ runner.temp }}/sv2-e2e-logs.tar.gz
+          if-no-files-found: ignore
+          retention-days: 14
+
+      # Unscoped pkill: safe only on a disposable GitHub-hosted runner. On a
+      # self-hosted runner it would kill other jobs' and manual runs'
+      # processes; there a runner-side cleanup hook scoped to the job does
+      # this instead.
+      - name: Sweep stray processes
+        if: always() && runner.environment == 'github-hosted'
+        run: |
+          pkill -f "[m]inerd" 2>/dev/null || true
+          pkill -f "[t]ranslator_sv2" 2>/dev/null || true
+
   e2e:
     name: Regtest money gate (self-hosted)
-    # Self-hosted runner: 36 cores and a synced BCH node, where this completes
-    # in minutes rather than timing out.
+    # V1 only: the runner labelled `bch-regtest`, with BCHN installed under
+    # /opt. Budget: build, unit tests and the V1 e2e measured 18-20 min on an
+    # idle 4 vCPU runner and up to 25 min when it was shared; the 40 min
+    # ceiling leaves 1.6x over the shared case. The Stratum V2 e2e runs in the
+    # `sv2-e2e` job, on its own runner and ports.
     #
     # CAUTION: if no runner carrying ALL of these labels is online, this job
     # does NOT skip -- it QUEUES, for up to 24 hours, and `timeout-minutes`
@@ -169,11 +424,11 @@ jobs:
     # self-hosted runner are a package: if the runner is ever decommissioned,
     # delete this job in the same change.
     runs-on: [self-hosted, bch-regtest]
-    # Don't spend runner cycles discovering a broken build that the 2-minute
-    # hosted job already found. Costs nothing on a green PR (the hosted job
+    # Don't spend runner cycles discovering a broken build that the few-minute
+    # build-and-unit job already found. Costs little on a green PR (that job
     # finishes long before the e2e would).
     needs: build-and-unit
-    timeout-minutes: 25
+    timeout-minutes: 40
     # Draft PRs skip the expensive job; marking ready re-triggers it.
     if: github.repository == 'cashstratum/dev' && github.event.pull_request.draft == false
 
@@ -206,12 +461,10 @@ jobs:
           # PATH -- without this the script exits 2 on "missing prerequisites",
           # which reads like a pass if the exit code is not checked.
           #
-          # /opt/bchn, NOT ~/bchn: the runner executes as the unprivileged
-          # `ghrunner` user, and the operator's own BCHN lives under a home
-          # directory that is mode 0750 and therefore not even traversable by
-          # ghrunner. /opt/bchn is a world-readable copy of the same v29.1.0
-          # build.
-          export PATH="/opt/bchn/bin:$PATH"
+          # /opt/bchn-<version>, NOT ~/bchn: the runner executes as the
+          # unprivileged `ghrunner` user and needs a world-readable install.
+          # Versions sit side by side, so BCHN_VERSION picks the binary.
+          export PATH="/opt/bchn-${BCHN_VERSION}/bin:$PATH"
           command -v bitcoind >/dev/null || { echo "::error::bitcoind not found on the runner"; exit 1; }
           ./testing/regtest-e2e.sh
           # exit 0 = all assertions passed
@@ -256,6 +509,14 @@ jobs:
       # blocks paying their own address -- which surfaces as a payout assertion
       # failure and looks exactly like a real payout bug. The bracket stops
       # pgrep/pkill matching this very command line.
+      #
+      # This job only ever runs self-hosted, where an unscoped pkill would also
+      # kill other jobs' and manual runs' processes, so the step is held to
+      # GitHub-hosted runners. On the self-hosted runners a cleanup hook scoped
+      # to the job removes stray miners instead.
       - name: Sweep stray miners
-        if: always()
-        run: pkill -f "[m]inerd" 2>/dev/null || true
+        if: always() && runner.environment == 'github-hosted'
+        run: |
+          pkill -f "[m]inerd" 2>/dev/null || true
+          pkill -f "[t]ranslator_sv2" 2>/dev/null || true
+          pkill -f "[s]v2_miner" 2>/dev/null || true

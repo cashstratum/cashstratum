@@ -43,17 +43,19 @@ static bool check_required_rule(const char* rule)
  * always-false storage it feeds was removed from the callers instead). */
 bool validate_address(connsock_t *cs, const char *address, bool *script, bool *segwit)
 {
-	uint8_t hash160[20];
+	uint8_t hash[CASHADDR_HASH_MAX];
+	size_t hash_len = 0;
 	bch_addr_type_t type;
 
 	(void)cs;
 
+	*script = *segwit = false;
 	if (unlikely(!address)) {
 		LOGWARNING("Null address passed to validate_address");
 		return false;
 	}
 
-	type = bch_classify_address(address, bch_get_cashaddr_prefix(), hash160);
+	type = bch_classify_address(address, bch_get_cashaddr_prefix(), hash, &hash_len);
 	switch (type) {
 	case BCH_ADDR_CASHADDR_P2PKH:
 	case BCH_ADDR_LEGACY_P2PKH:
@@ -68,6 +70,11 @@ bool validate_address(connsock_t *cs, const char *address, bool *script, bool *s
 		*segwit = false;
 		LOGINFO("Valid BCH address %s (P2SH%s)", address,
 			type == BCH_ADDR_CASHADDR_P2SH ? ", CashAddr" : ", legacy");
+		return true;
+	case BCH_ADDR_CASHADDR_P2SH32:
+		*script = true;
+		*segwit = false;
+		LOGINFO("Valid BCH address %s (P2SH32, CashAddr)", address);
 		return true;
 	case BCH_ADDR_INVALID:
 	default:
@@ -224,6 +231,7 @@ bool gen_gbtbase(connsock_t *cs, gbtbase_t *gbt)
 	gbt->version = version;
 
 	gbt->curtime = curtime;
+	gbt->mintime = yyjson_get_uint(yyjson_obj_get(res_val, "mintime"));
 
 	snprintf(gbt->ntime, 9, "%08x", curtime);
 	yyjson_mut_obj_add_str(mut_doc, mut_root, "ntime", gbt->ntime);
@@ -511,4 +519,26 @@ out_free:
 	yyjson_doc_free(doc);
 out:
 	return ret;
+}
+
+/* Query a specific parent, so a concurrent tip change cannot mix contexts. */
+uint32_t get_block_mintime(connsock_t *cs, const char *hash)
+{
+	yyjson_doc *doc;
+	yyjson_val *value;
+	char request[160];
+	uint64_t mtp = 0;
+
+	if (strlen(hash) != 64 || !validhex(hash))
+		return 0;
+	snprintf(request, sizeof(request),
+		 "{\"method\":\"getblockheader\",\"params\":[\"%s\",true]}\n", hash);
+	doc = yyjson_rpc_response(cs, request);
+	if (!doc)
+		return 0;
+	value = yyjson_obj_get(yyjson_obj_get(yyjson_doc_get_root(doc), "result"), "mediantime");
+	if (yyjson_is_uint(value))
+		mtp = yyjson_get_uint(value);
+	yyjson_doc_free(doc);
+	return mtp && mtp < UINT32_MAX ? (uint32_t)mtp + 1 : 0;
 }

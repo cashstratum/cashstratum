@@ -40,3 +40,22 @@ func TestCanonicalAddressIsIdempotent(t *testing.T) {
 		}
 	}
 }
+
+func TestCanonicalAddressMergesP2SH32Spellings(t *testing.T) {
+	const want = "pvch8mmxy0rtfrlarg7ucrxxfzds5pamg73h7370aa87d80gyhqxqaw3dsfwg"
+	for _, s := range []string{
+		want,
+		"bitcoincash:" + want,
+		"BITCOINCASH:PVCH8MMXY0RTFRLARG7UCRXXFZDS5PAMG73H7370AA87D80GYHQXQAW3DSFWG",
+		"PVCH8MMXY0RTFRLARG7UCRXXFZDS5PAMG73H7370AA87D80GYHQXQAW3DSFWG",
+		" " + want + " ",
+	} {
+		if got := CanonicalAddress(s); got != want {
+			t.Fatalf("CanonicalAddress(%q) = %q, want %q", s, got, want)
+		}
+	}
+	const reg = "bchreg:pvch8mmxy0rtfrlarg7ucrxxfzds5pamg73h7370aa87d80gyhqxqtrje0dvj"
+	if got := CanonicalAddress("BCHREG:PVCH8MMXY0RTFRLARG7UCRXXFZDS5PAMG73H7370AA87D80GYHQXQTRJE0DVJ"); got != reg[len("bchreg:"):] {
+		t.Fatalf("regtest P2SH32 canonicalised to %q", got)
+	}
+}

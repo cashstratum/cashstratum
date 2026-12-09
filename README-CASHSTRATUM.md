@@ -86,6 +86,9 @@ Simply use your **BCH address as your mining username**:
 # Legacy Base58 format
 ./cgminer -o stratum+tcp://pool:3333 -u 1A1z7agoat8Bt8ZVUUxkKvWAWgHtdNi3nn -p x
 
+# P2SH32 CashAddr (a 32-byte script hash, 61 characters without the prefix)
+./cgminer -o stratum+tcp://pool:3333 -u bitcoincash:pvch8mmxy0rtfrlarg7ucrxxfzds5pamg73h7370aa87d80gyhqxqaw3dsfwg -p x
+
 # Multi-worker mode (add `.workername` or `_workername` suffix)
 ./cgminer -o stratum+tcp://pool:3333 -u bitcoincash:qr95sy3j9xwd2ap32xkykttr4cvcu7as4y0qverfuy.rig01 -p x
 ```
@@ -185,6 +188,8 @@ that every configuration has been validated on mainnet.
     - `bchtest:` (testnet)
     - `bchreg:` (regtest)
   - Backwards compatible with legacy Base58 addresses
+  - Accepts P2PKH, P2SH and P2SH32 CashAddr payout addresses. A P2SH32 address is paid
+    `OP_HASH256 <32-byte hash> OP_EQUAL`; it has no legacy Base58 form
   - **Production Proven**: Successfully mining on mainnet and testnet
 
 #### 3. **Advanced Multi-Difficulty Management** ✅
@@ -508,6 +513,37 @@ under load in your environment before relying on them for availability.
 - ✅ **Zero share loss** during failover
 - ✅ **Miners never disconnected** (seamless transition)
 
+### Stratum V2 Channel Limits
+
+A build with Stratum V2 support (`--enable-sv2`) caps how many SV2 mining channels
+can be open at once. Three limits apply, and an open past any of them is refused
+with `channel-limit-reached`:
+
+| Key | Applies to | Default |
+|---|---|---|
+| `sv2_max_client_channels` | one connection | 1024 |
+| `sv2_max_source_channels` | one source address (an IPv4 address, or an IPv6 /64), across all of its connections | the larger of `sv2_max_channels / 8` and `sv2_max_client_channels` |
+| `sv2_max_channels` | the whole pool | 4096 |
+
+```json
+{
+"sv2url" : "0.0.0.0:3336",
+"sv2_max_client_channels" : 1024,
+"sv2_max_source_channels" : 1024,
+"sv2_max_channels" : 4096
+}
+```
+
+- A translator that does not aggregate opens one channel per downstream miner, so
+  `sv2_max_client_channels` is how many miners one translator can serve.
+- At startup, a per-source limit below the per-connection limit is raised to it,
+  and a pool-wide limit below the per-source limit is raised to that, each with a
+  warning in the log.
+- Reaching the pool-wide limit is logged as a warning, at most once a minute. A few
+  translators each at the per-connection limit can use every channel and lock out
+  other SV2 miners, so keep `sv2_max_channels` at several times
+  `sv2_max_client_channels`.
+
 ## 🎯 NiceHash & MiningRigRentals Setup
 
 ### ✅ Production Tested & Verified
@@ -776,6 +812,8 @@ split.
 | 8 | A block by one miner resets only that miner's round; a bystander's round survives |
 | 9 | Prefixed and bare spellings of the **same** address are one user account |
 | 10 | The coinbase scriptSig is consensus-shaped: BIP34 height first, ≤ 100 bytes, `btcsig` byte-exact right after the height with no length byte, and the extranonce push last |
+| 22 | A bare P2SH32 CashAddr username is paid its own 35-byte `OP_HASH256 <32> OP_EQUAL` script, never the pool's `bchaddress`, and its prefixed spelling is the same user |
+| 23 | With a P2SH32 `bchaddress` and a P2SH32 `pooladdress`, in solo mode (a non-address username) and in pool mode, the coinbase pays both 35-byte scripts byte for byte, with the fee split applied |
 
 > [!NOTE]
 > The pool canonicalises CashAddr usernames to the canonical form

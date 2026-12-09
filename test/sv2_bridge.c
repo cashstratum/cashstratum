@@ -85,6 +85,103 @@ static void test_relation(void)
 	       "a tip we have never had means the pool leads us");
 }
 
+/* Push a fresh local tip carrying local_nbits, then classify pool_nbits. */
+static enum sv2_tip_reject nbits_vs(struct sv2_tip_ring *r, uint8_t *seed,
+				    uint32_t local_nbits, uint32_t pool_nbits)
+{
+	const uint32_t ntime = 1700000000;
+	uint8_t h[32];
+
+	mkhash(h, (*seed)++);
+	sv2_tip_push(r, h, local_nbits, ntime);
+	return sv2_tip_plausible(r, pool_nbits, ntime);
+}
+
+/*
+ * Edges of the 2x nbits window. A compact nbits encodes the target
+ * mant * 256^(size - 3), where size is the top byte and mant the low 23 bits;
+ * for size < 3 the mantissa is shifted right and the bits shifted out are lost.
+ * Each expected result below follows from that integer arithmetic alone.
+ */
+static void test_nbits_bounds(void)
+{
+	struct sv2_tip_ring r = {};
+	uint8_t seed = 40;
+
+	/*
+	 * Lower edge, local 0x17033ec5 (target 0x033ec5 * 256^20).
+	 * 0x019f63 * 2 = 0x033ec6 >= 0x033ec5: ratio just under 2, accepted.
+	 * (0x019f62 * 2 = 0x033ec4 < 0x033ec5 is the rejected twin in
+	 * test_plausible().)
+	 */
+	expect(nbits_vs(&r, &seed, 0x17033ec5, 0x17019f63) == SV2_TIP_OK,
+	       "just inside 2x target decrease is accepted");
+
+	/*
+	 * Same window with the local tip holding the larger target.
+	 * 0x033ec5 * 2 = 0x067d8a: exactly half, accepted.
+	 * 0x033ec5 * 2 = 0x067d8a < 0x067d8b: just under half, rejected.
+	 * 0x033ec6 * 2 = 0x067d8c > 0x067d8b: just over half, accepted.
+	 */
+	expect(nbits_vs(&r, &seed, 0x17067d8a, 0x17033ec5) == SV2_TIP_OK,
+	       "local target exactly 2x the pool target is accepted");
+	expect(nbits_vs(&r, &seed, 0x17067d8b, 0x17033ec5) == SV2_TIP_NBITS,
+	       "local target just past 2x the pool target is rejected");
+	expect(nbits_vs(&r, &seed, 0x17067d8b, 0x17033ec6) == SV2_TIP_OK,
+	       "local target just inside 2x the pool target is accepted");
+
+	/*
+	 * 2x across a compact exponent byte, from local 0x17400000 = 2^22 * 2^160
+	 * = 2^182.
+	 * 0x18008000 = 2^15 * 2^168 = 2^183, exactly 2x: accepted.
+	 * 0x18008001 = 2^183 + 2^168, past 2x: rejected.
+	 * 0x17200000 = 2^21 * 2^160 = 2^181, exactly half: accepted.
+	 * 0x171fffff = (2^21 - 1) * 2^160, just under half: rejected.
+	 */
+	expect(nbits_vs(&r, &seed, 0x17400000, 0x18008000) == SV2_TIP_OK,
+	       "exact 2x across an exponent byte is accepted");
+	expect(nbits_vs(&r, &seed, 0x17400000, 0x18008001) == SV2_TIP_NBITS,
+	       "just past 2x across an exponent byte is rejected");
+	expect(nbits_vs(&r, &seed, 0x17400000, 0x17200000) == SV2_TIP_OK,
+	       "exact half one mantissa bit down is accepted");
+	expect(nbits_vs(&r, &seed, 0x17400000, 0x171fffff) == SV2_TIP_NBITS,
+	       "just under half one mantissa bit down is rejected");
+	/* Mirror: the local tip on the far side of the exponent byte. */
+	expect(nbits_vs(&r, &seed, 0x18008000, 0x17400000) == SV2_TIP_OK,
+	       "exact half across an exponent byte is accepted");
+	expect(nbits_vs(&r, &seed, 0x18008001, 0x17400000) == SV2_TIP_NBITS,
+	       "just under half across an exponent byte is rejected");
+
+	/*
+	 * Encoding size cap. 0x22400000 = 2^22 * 256^31 = 2^270 and
+	 * 0x23004000 = 2^14 * 256^32 = 2^270: the same target, so only the size
+	 * limit (34 bytes) separates them.
+	 */
+	expect(nbits_vs(&r, &seed, 0x22400000, 0x22400000) == SV2_TIP_OK,
+	       "a 34 byte compact size is still decoded");
+	expect(nbits_vs(&r, &seed, 0x22400000, 0x23004000) == SV2_TIP_NBITS,
+	       "a 35 byte compact size is rejected even at an equal target");
+
+	/*
+	 * Sizes below 3 shift the mantissa right by 8 * (3 - size) bits.
+	 * 0x02008000 -> 0x8000 >> 8 = 128, equal to 0x03000080 = 128: accepted.
+	 * 0x020080ff -> 0x80ff >> 8 = 128 (the 0xff byte is dropped), exactly 2x
+	 * of 0x03000040 = 64: accepted. Keeping the dropped byte would make it
+	 * 128.996 and push it past 2x.
+	 * 0x020000ff -> 0x00ff >> 8 = 0, no target at all: rejected, although
+	 * 255/256 would sit within 2x of 0x03000001 = 1.
+	 * 0x01003456 -> 0x3456 >> 16 = 0: rejected.
+	 */
+	expect(nbits_vs(&r, &seed, 0x03000080, 0x02008000) == SV2_TIP_OK,
+	       "a 2 byte compact size decodes to its shifted mantissa");
+	expect(nbits_vs(&r, &seed, 0x03000040, 0x020080ff) == SV2_TIP_OK,
+	       "a 2 byte compact size drops the low mantissa byte");
+	expect(nbits_vs(&r, &seed, 0x03000001, 0x020000ff) == SV2_TIP_NBITS,
+	       "a 2 byte compact size that shifts to zero is rejected");
+	expect(nbits_vs(&r, &seed, 0x03000001, 0x01003456) == SV2_TIP_NBITS,
+	       "a 1 byte compact size that shifts to zero is rejected");
+}
+
 static void test_plausible(void)
 {
 	struct sv2_tip_ring r = {};
@@ -141,6 +238,8 @@ static void test_plausible(void)
 	sv2_tip_push(&r, h, 0x18008000, local_ntime);
 	expect(sv2_tip_plausible(&r, 0x177fffff, local_ntime) == SV2_TIP_OK,
 	       "exponent-byte downward rollover stays plausible");
+
+	test_nbits_bounds();
 }
 
 static void test_strings(void)

@@ -376,8 +376,9 @@ func parseBlock(body string) Event {
 	}
 	if m := reSV2Acc.FindStringSubmatch(body); m != nil {
 		if h, ok := i64(m[1]); ok {
-			addr, _ := SplitWorker(m[2])
-			return Event{Kind: KindSV2Accepted, Height: h, Worker: m[2], Address: addr, Protocol: "SV2"}
+			w := SolverName(m[2])
+			addr, _ := SplitWorker(w)
+			return Event{Kind: KindSV2Accepted, Height: h, Worker: w, Address: addr, Protocol: "SV2"}
 		}
 	}
 	return Event{}

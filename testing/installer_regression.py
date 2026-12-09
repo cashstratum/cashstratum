@@ -6,6 +6,7 @@ import json
 import os
 import pathlib
 import pwd
+import shlex
 import subprocess
 import tempfile
 import threading
@@ -34,7 +35,7 @@ class InstallerTests(unittest.TestCase):
             executable.write_text('#!/bin/sh\nexit 0\n'); executable.chmod(0o755)
         self.stage = self.root / 'stage'
         self.stage.mkdir()
-        self.node_brand = '/Bitcoin Cash Node:29.1.0/'
+        self.node_brand = '/Bitcoin Cash Node:29.2.0/'
         self.address_valid = True
         owner = self
         class RPC(http.server.BaseHTTPRequestHandler):
@@ -54,13 +55,13 @@ class InstallerTests(unittest.TestCase):
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
 
-    def run_solo(self, rpc_url=None):
+    def run_solo(self, rpc_url=None, extra=()):
         env = os.environ.copy(); env['CASHSTRATUM_RPC_PASSWORD'] = 'private-fixture'
         env['PATH'] = str(self.commands)+os.pathsep+env['PATH']
         return subprocess.run(['bash', str(REPO/'scripts/install-cashstratum-solo.sh'),
             '--source-dir', str(self.source), '--destdir', str(self.stage), '--no-start',
             '--user', pwd.getpwuid(os.getuid()).pw_name, '--rpc-user', 'fixture',
-            '--rpc-url', rpc_url or f'127.0.0.1:{self.server.server_port}', '--address', ADDRESS],
+            '--rpc-url', rpc_url or f'127.0.0.1:{self.server.server_port}', '--address', ADDRESS, *extra],
             env=env, text=True, capture_output=True)
 
     def test_fresh_and_rerun_preserve_config_and_legacy_evidence(self):
@@ -91,6 +92,193 @@ class InstallerTests(unittest.TestCase):
         result = self.run_solo()
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(binary.read_bytes(), b'previous working binary')
+
+    def fake_configure(self, summary_yes=True):
+        """Make the fixture configure log its flags and print the SV2 summary line."""
+        log = self.root/'configure-args'
+        script = self.source/'configure'
+        state = 'yes' if summary_yes else 'no'
+        script.write_text('#!/bin/sh\necho "$*" > "%s"\n'
+                          'echo "  SV2 (Stratum V2).....: %s"\nexit 0\n' % (log, state))
+        script.chmod(0o755)
+        return log
+
+    def add_secp(self):
+        include = self.source/'src/secp256k1/include'; include.mkdir(parents=True)
+        (include/'secp256k1_ellswift.h').write_text('')
+
+    def test_solo_default_build_disables_sv2(self):
+        log = self.fake_configure()
+        result = self.run_solo(); self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(log.read_text().strip(), '--disable-sv2')
+        self.assertFalse((self.stage/'opt/cashstratum/.sv2-build').exists())
+
+    def test_solo_sv2_flag_enables_sv2_and_is_remembered(self):
+        log = self.fake_configure(); self.add_secp()
+        result = self.run_solo(extra=['--sv2']); self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(log.read_text().strip(), '--enable-sv2')
+        self.assertTrue((self.stage/'opt/cashstratum/.sv2-build').exists())
+        # A rerun without the flag keeps SV2; --disable-sv2 opts back out.
+        again = self.run_solo(); self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertEqual(log.read_text().strip(), '--enable-sv2')
+        self.assertIn('Previous install was built with Stratum V2', again.stdout)
+        off = self.run_solo(extra=['--disable-sv2']); self.assertEqual(off.returncode, 0, off.stderr)
+        self.assertEqual(log.read_text().strip(), '--disable-sv2')
+        self.assertFalse((self.stage/'opt/cashstratum/.sv2-build').exists())
+
+    def sv2_conf(self):
+        return self.stage/'opt/cashstratum/cashstratum.conf'
+
+    def test_solo_sv2_persists_key_paths_under_install_dir(self):
+        self.fake_configure(); self.add_secp()
+        result = self.run_solo(extra=['--sv2']); self.assertEqual(result.returncode, 0, result.stderr)
+        config = json.loads(self.sv2_conf().read_text())
+        self.assertEqual(config['sv2_authority_key'], '/opt/cashstratum/sv2/sv2_authority.key')
+        self.assertEqual(config['sv2_static_key'], '/opt/cashstratum/sv2/sv2_static.key')
+        keydir = self.stage/'opt/cashstratum/sv2'
+        self.assertEqual(keydir.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(list(keydir.iterdir()), [])  # the daemon creates the files
+        self.assertEqual(self.sv2_conf().stat().st_mode & 0o777, 0o600)
+        # A rerun is a no-op on the configuration.
+        before = self.sv2_conf().read_bytes()
+        again = self.run_solo(); self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertEqual(self.sv2_conf().read_bytes(), before)
+
+    def test_solo_sv2_keeps_operator_key_settings(self):
+        first = self.run_solo(); self.assertEqual(first.returncode, 0, first.stderr)
+        data = json.loads(self.sv2_conf().read_text())
+        data['sv2_authority_key'] = '/etc/cashstratum/authority.key'
+        self.sv2_conf().write_text(json.dumps(data, indent=4)+'\n')
+        self.fake_configure(); self.add_secp()
+        result = self.run_solo(extra=['--sv2']); self.assertEqual(result.returncode, 0, result.stderr)
+        config = json.loads(self.sv2_conf().read_text())
+        self.assertEqual(config['sv2_authority_key'], '/etc/cashstratum/authority.key')
+        self.assertEqual(config['sv2_static_key'], '/opt/cashstratum/sv2/sv2_static.key')
+        # Both set by the operator: the file is not rewritten at all.
+        config['sv2_static_key'] = '/etc/cashstratum/static.key'
+        self.sv2_conf().write_text(json.dumps(config, indent=4)+'\n')
+        original = self.sv2_conf().read_bytes()
+        again = self.run_solo(); self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertEqual(self.sv2_conf().read_bytes(), original)
+
+    def test_solo_sv2_never_touches_existing_key_files(self):
+        first = self.run_solo(); self.assertEqual(first.returncode, 0, first.stderr)
+        keydir = self.stage/'opt/cashstratum/sv2'; keydir.mkdir()
+        keyfile = keydir/'sv2_authority.key'; keyfile.write_text('# existing\n'+'ab'*32+'\n')
+        keyfile.chmod(0o600)
+        self.fake_configure(); self.add_secp()
+        result = self.run_solo(extra=['--sv2']); self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(keyfile.read_text(), '# existing\n'+'ab'*32+'\n')
+        self.assertEqual(keyfile.stat().st_mode & 0o777, 0o600)
+
+    def test_non_sv2_install_adds_no_key_settings(self):
+        result = self.run_solo(); self.assertEqual(result.returncode, 0, result.stderr)
+        config = json.loads(self.sv2_conf().read_text())
+        self.assertNotIn('sv2_authority_key', config); self.assertNotIn('sv2_static_key', config)
+        self.assertFalse((self.stage/'opt/cashstratum/sv2').exists())
+
+    def persist(self, conf, legacy=''):
+        keydir = self.root/'keys'
+        return subprocess.run(['python3', str(REPO/'scripts/sv2-persist-keys.py'), '--conf', str(conf),
+            '--key-dir', '/srv/cs/sv2', '--disk-dir', str(keydir), '--legacy-dir', legacy],
+            text=True, capture_output=True), keydir
+
+    def test_sv2_key_helper_copies_legacy_keys_without_overwriting(self):
+        legacy = self.root/'legacy'; legacy.mkdir()
+        for name, digit in (('sv2_authority.key', 'a'), ('sv2_static.key', 'b')):
+            (legacy/name).write_text('# key\n'+digit*64+'\n'); (legacy/name).chmod(0o600)
+        conf = self.root/'helper.conf'; conf.write_text('{"serverurl": ["0.0.0.0:3333"]}\n'); conf.chmod(0o640)
+        keydir = self.root/'keys'; keydir.mkdir(); (keydir/'sv2_static.key').write_text('# keep\n'+'c'*64+'\n')
+        (keydir/'sv2_static.key').chmod(0o600)
+        result, _ = self.persist(conf, str(legacy)); self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((keydir/'sv2_authority.key').read_text(), '# key\n'+'a'*64+'\n')
+        self.assertEqual((keydir/'sv2_authority.key').stat().st_mode & 0o777, 0o600)
+        self.assertEqual((keydir/'sv2_static.key').read_text(), '# keep\n'+'c'*64+'\n')
+        self.assertEqual(conf.stat().st_mode & 0o777, 0o640)
+        self.assertEqual(json.loads(conf.read_text())['sv2_authority_key'], '/srv/cs/sv2/sv2_authority.key')
+
+    def test_sv2_key_helper_refuses_unsafe_legacy_keys_and_bad_configs(self):
+        legacy = self.root/'legacy'; legacy.mkdir()
+        (legacy/'sv2_authority.key').write_text('d'*64+'\n'); (legacy/'sv2_authority.key').chmod(0o644)
+        conf = self.root/'helper.conf'; conf.write_text('{}\n')
+        result, keydir = self.persist(conf, str(legacy)); self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((keydir/'sv2_authority.key').exists())
+        broken = self.root/'broken.conf'; broken.write_text('not json')
+        result, _ = self.persist(broken); self.assertEqual(result.returncode, 3)
+        self.assertEqual(broken.read_text(), 'not json')
+        trailing = self.root/'trailing.conf'; trailing.write_text('{}\ntrailing text\n')
+        result, _ = self.persist(trailing); self.assertEqual(result.returncode, 3)
+        self.assertEqual(trailing.read_text(), '{}\ntrailing text\n')
+        scalar = self.root/'scalar.conf'; scalar.write_text('[1]\n')
+        result, _ = self.persist(scalar); self.assertEqual(result.returncode, 3)
+        done = self.root/'done.conf'
+        done.write_text('{"sv2_authority_key": "/a", "sv2_static_key": "/b"}\n')
+        result, _ = self.persist(done); self.assertEqual(result.returncode, 0)
+
+    def test_solo_sv2_unparseable_conf_warns_and_does_not_claim_persistence(self):
+        # The solo installer validates the configuration as JSON before this point,
+        # so a conf the helper cannot parse is only reachable by running the block
+        # itself: extract it and the closing summary and run them under set -e.
+        text = (REPO/'scripts/install-cashstratum-solo.sh').read_text()
+        start = text.index('KEYS_PERSISTED=false')
+        block = text[start:text.index('\nfi\nif [[ -f "$WORK_DIR/source/clean-old-blocks.sh"', start)+4]
+        block = block.replace('${BASH_SOURCE[0]}', str(REPO/'scripts/install-cashstratum-solo.sh'))
+        summary = text[text.index('if [[ "${BUILD_SV2:-false}" == true ]]; then\n    if [[ "$KEYS_PERSISTED"'):text.index("printf 'Optional Go API")]
+        target = self.root/'solo-target'; target.mkdir()
+        def run(conf_text):
+            (target/'cashstratum.conf').write_text(conf_text)
+            script = (f'set -euo pipefail\nBUILD_SV2=true\nDESTDIR=/x\nWORK_DIR={shlex.quote(str(REPO))}/nonexistent\n'
+                      f'TARGET={shlex.quote(str(target))}\nINSTALL_DIR=/opt/cashstratum\nSERVICE_USER={pwd.getpwuid(os.getuid()).pw_name}\n'
+                      f'{block}\n{summary}')
+            return subprocess.run(['bash', '-c', script], text=True, capture_output=True)
+        bad = run('{}\ntrailing text\n'); self.assertEqual(bad.returncode, 0, bad.stderr)
+        self.assertIn('NOT added', bad.stderr)
+        self.assertNotIn('Noise keys persist', bad.stdout); self.assertIn('NOT configured', bad.stdout)
+        self.assertEqual((target/'cashstratum.conf').read_text(), '{}\ntrailing text\n')
+        good = run('{}\n'); self.assertEqual(good.returncode, 0, good.stderr)
+        self.assertIn('Noise keys persist', good.stdout)
+
+    def test_general_installer_sv2_key_block_handles_helper_exit_codes(self):
+        # The installer is interactive, so run the exact block it uses under set -e.
+        text = (REPO/'install-cashstratum.sh').read_text()
+        start = text.index('if [[ "$BUILD_SV2" == true ]]; then\n    persist_rc=0')
+        block = text[start:text.index('\nfi\n', start)+4]
+        install = self.root/'general'; install.mkdir()
+        def run(conf_text):
+            (install/'cashstratum.conf').write_text(conf_text)
+            script = f'set -euo pipefail\nYELLOW=""; NC=""\nBUILD_SV2=true\nCURRENT_DIR={shlex.quote(str(REPO))}\nINSTALL_DIR={shlex.quote(str(install))}\n{block}\necho reached-end\n'
+            return subprocess.run(['bash', '-c', script], text=True, capture_output=True)
+        ok = run('{"serverurl": ["0.0.0.0:3333"]}\n'); self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertIn('reached-end', ok.stdout)
+        config = json.loads((install/'cashstratum.conf').read_text())
+        self.assertEqual(config['sv2_authority_key'], f'{install}/sv2/sv2_authority.key')
+        bad = run('{}\ntrailing text\n'); self.assertEqual(bad.returncode, 0, bad.stderr)
+        self.assertIn('reached-end', bad.stdout); self.assertIn('NOT added', bad.stdout)
+        self.assertEqual((install/'cashstratum.conf').read_text(), '{}\ntrailing text\n')
+
+    def test_solo_sv2_fails_unless_summary_reports_yes(self):
+        self.fake_configure(summary_yes=False); self.add_secp()
+        result = self.run_solo(extra=['--sv2'])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('did not enable it', result.stderr)
+        self.assertFalse((self.stage/'opt/cashstratum/cashstratum').exists())
+
+    def test_solo_sv2_fails_without_secp256k1_sources(self):
+        self.fake_configure()
+        result = self.run_solo(extra=['--sv2'])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('src/secp256k1', result.stderr)
+
+    def test_general_installer_pins_sv2_choice(self):
+        installer = (REPO/'install-cashstratum.sh').read_text()
+        self.assertIn('./configure --prefix="$INSTALL_DIR/build" --disable-sv2', installer)
+        self.assertIn('--enable-sv2 >"$CONFIGURE_OUT"', installer)
+        self.assertIn("grep -Fq 'SV2 (Stratum V2).....: yes'", installer)
+        proxy = (REPO/'scripts/install-csproxy.sh').read_text()
+        self.assertIn('./configure --disable-sv2', proxy)
+        self.assertNotIn('--sv2', proxy)
+        self.assertNotIn('sv2-persist-keys', proxy)
+        self.assertIn('sv2-persist-keys.py', installer)
 
     def test_bitcoin_core_rejected_before_install(self):
         self.node_brand = '/Satoshi:31.1.0/'

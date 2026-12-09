@@ -1,9 +1,10 @@
 # Installing CashStratum
 
-CashStratum serves Bitcoin Cash miners over Stratum V1. It requires an existing,
-synced BCH full node; [Supported nodes](#supported-nodes) lists which ones. The
-installers do not provision Bitcoin Core, change a node's configuration, download
-its blockchain, or enable Stratum V2.
+CashStratum serves Bitcoin Cash miners over Stratum V1, and optionally over Stratum V2.
+It requires an existing, synced BCH full node; [Supported nodes](#supported-nodes) lists
+which ones. The installers do not provision Bitcoin Core, change a node's configuration
+or download its blockchain. They build Stratum V2 only when asked; see
+[Stratum V2 builds](#stratum-v2-builds).
 
 ## Supported nodes
 
@@ -167,6 +168,35 @@ Systemd setup and optional API/notifier activation are
 provided by `sudo ./post-install.sh`. For RPC-validated, reproducible installations,
 prefer the solo installer above.
 
+## Stratum V2 builds
+
+Both `install-cashstratum.sh` and `scripts/install-cashstratum-solo.sh` build without
+Stratum V2 (`--disable-sv2`) by default. Add `--sv2` to build it:
+
+```sh
+bash install-cashstratum.sh --sv2
+sudo --preserve-env=CASHSTRATUM_RPC_PASSWORD \
+  bash scripts/install-cashstratum-solo.sh --source-dir "$PWD" --user cashstratum \
+  --rpc-url 127.0.0.1:8332 --rpc-user pool \
+  --address 'bitcoincash:YOUR_VALID_CASHADDR' --no-start --sv2
+```
+
+| Flag | Effect |
+|---|---|
+| `--sv2` | Builds with `./configure --enable-sv2`. Needs the libsodium development files (`libsodium-dev` on Debian and Ubuntu, `libsodium-devel` on Fedora) and the `src/secp256k1` sources, which a release tree includes and a git checkout fetches as a submodule. The installer refuses to install unless the configure summary reports `SV2 (Stratum V2).....: yes`, and writes a `.sv2-build` marker in the installation directory. |
+| `--disable-sv2` | Builds without Stratum V2 and removes the `.sv2-build` marker. |
+| *(neither)* | Builds with Stratum V2 if the installation directory has a `.sv2-build` marker from an earlier `--sv2` run, and without it otherwise. |
+
+The marker means an upgrade keeps the build you chose: re-running an installer without a flag
+does not drop Stratum V2. The installers build it, and with `--sv2` they also set
+`sv2_authority_key` and `sv2_static_key` to `sv2/sv2_authority.key` and `sv2/sv2_static.key` under
+the installation directory whenever those settings are absent. The directory is mode 0700 and
+owned by the service user; the daemon creates the key files on first start. A setting you already
+made, and any existing key file, is left as it is, and keys from an earlier run under
+`/tmp/cashstratum` are copied to the new location so clients keep the public key they pinned. They
+add no `sv2url` or firewall rule, so the installed pool still serves V1 only until you configure
+Stratum V2 by hand as described in [Stratum V2](sv2.md).
+
 ## Running a second instance
 
 A host can run a second pool beside the first, for example a pro-rata pool with a fee next to a
@@ -309,3 +339,6 @@ day of expiry. The client side, ckproxy and the job-declarator client, accepts o
 After upgrading, a restart is sufficient: the authority key and miner URLs do not change. Upgrade
 pool servers before proxies and job-declarator clients, because an updated client refuses an
 upstream still serving version 1.
+
+Key generation, storage and the miner URL are covered in
+[Stratum V2: Noise keys and the pool URL](sv2.md#noise-keys-and-the-pool-url).

@@ -5,6 +5,30 @@
 
 set -euo pipefail
 
+# Stratum V2 is opt-in: the default build stays --disable-sv2.
+SV2_REQUEST=''
+for arg in "$@"; do
+    case "$arg" in
+        --sv2) SV2_REQUEST=yes ;;
+        --disable-sv2) SV2_REQUEST=no ;;
+        --help|-h)
+            cat <<'HELP'
+Usage: install-cashstratum.sh [--sv2 | --disable-sv2]
+  --sv2          Build with Stratum V2 support (needs libsodium-dev and the
+                 src/secp256k1 sources). Fails unless the configure summary
+                 reports SV2 enabled. Remembered in INSTALL_DIR/.sv2-build so
+                 later runs keep building with it.
+  --disable-sv2  Build without Stratum V2 (the default) and forget a remembered --sv2.
+HELP
+            exit 0 ;;
+        *) echo "Unknown argument: $arg" >&2; exit 2 ;;
+    esac
+done
+SV2_APT=''; SV2_YUM=''; SV2_BREW=''
+if [[ "$SV2_REQUEST" == yes ]]; then
+    SV2_APT=' libsodium-dev'; SV2_YUM=' libsodium-devel'; SV2_BREW=' libsodium'
+fi
+
 echo "======================================"
 echo "CashStratum Installation"
 echo "======================================"
@@ -77,9 +101,15 @@ check_library() {
 if [[ "$OS" == "linux" ]]; then
     check_library "libzmq" && true || MISSING_DEPS+=("libzmq-dev")
     check_library "libssl" && true || MISSING_DEPS+=("libssl-dev")
+    if [[ "$SV2_REQUEST" == yes ]]; then
+        check_library "libsodium" && true || MISSING_DEPS+=("libsodium-dev")
+    fi
 elif [[ "$OS" == "mac" ]]; then
     check_library "" "zeromq" && true || MISSING_DEPS+=("zeromq")
     check_library "" "openssl" && true || MISSING_DEPS+=("openssl")
+    if [[ "$SV2_REQUEST" == yes ]]; then
+        check_library "" "libsodium" && true || MISSING_DEPS+=("libsodium")
+    fi
 fi
 
 if [ ${#MISSING_DEPS[@]} -gt 0 ]; then
@@ -90,14 +120,14 @@ if [ ${#MISSING_DEPS[@]} -gt 0 ]; then
         echo "Install with:"
         if command -v apt-get &> /dev/null; then
             echo "  sudo apt-get update"
-            echo "  sudo apt-get install -y build-essential autoconf automake libtool pkg-config libzmq3-dev libssl-dev yasm python3"
+            echo "  sudo apt-get install -y build-essential autoconf automake libtool pkg-config libzmq3-dev libssl-dev yasm python3$SV2_APT"
         elif command -v yum &> /dev/null; then
             echo "  sudo yum groupinstall 'Development Tools'"
-            echo "  sudo yum install -y autoconf automake libtool pkgconfig zeromq-devel openssl-devel yasm python3"
+            echo "  sudo yum install -y autoconf automake libtool pkgconfig zeromq-devel openssl-devel yasm python3$SV2_YUM"
         fi
     elif [[ "$OS" == "mac" ]]; then
         echo "Install with Homebrew:"
-        echo "  brew install autoconf automake libtool pkg-config zeromq openssl yasm python3"
+        echo "  brew install autoconf automake libtool pkg-config zeromq openssl yasm python3$SV2_BREW"
     fi
 
     echo
@@ -108,10 +138,10 @@ if [ ${#MISSING_DEPS[@]} -gt 0 ]; then
         if [[ "$OS" == "linux" ]]; then
             if command -v apt-get &> /dev/null; then
                 sudo apt-get update
-                sudo apt-get install -y build-essential autoconf automake libtool pkg-config libzmq3-dev libssl-dev yasm python3
+                sudo apt-get install -y build-essential autoconf automake libtool pkg-config libzmq3-dev libssl-dev yasm python3$SV2_APT
             elif command -v yum &> /dev/null; then
                 sudo yum groupinstall -y 'Development Tools'
-                sudo yum install -y autoconf automake libtool pkgconfig zeromq-devel openssl-devel yasm python3
+                sudo yum install -y autoconf automake libtool pkgconfig zeromq-devel openssl-devel yasm python3$SV2_YUM
             else
                 echo -e "${RED}Unsupported package manager. Please install dependencies manually.${NC}"
                 exit 1
@@ -121,7 +151,7 @@ if [ ${#MISSING_DEPS[@]} -gt 0 ]; then
                 echo -e "${RED}Homebrew not found. Please install from https://brew.sh${NC}"
                 exit 1
             fi
-            brew install autoconf automake libtool pkg-config zeromq openssl yasm python3
+            brew install autoconf automake libtool pkg-config zeromq openssl yasm python3$SV2_BREW
         fi
         echo -e "${GREEN}✓ Dependencies installed${NC}"
     else
@@ -145,6 +175,22 @@ echo "Building from: $CURRENT_DIR"
 echo "Installing to: $INSTALL_DIR"
 echo
 
+# Stratum V2 is remembered from a previous --sv2 install so an upgrade does not
+# silently rebuild the daemon without it; --disable-sv2 clears that.
+BUILD_SV2=false
+if [[ "$SV2_REQUEST" == yes ]]; then
+    BUILD_SV2=true
+elif [[ "$SV2_REQUEST" != no && -e "$INSTALL_DIR/.sv2-build" ]]; then
+    BUILD_SV2=true
+    echo "Previous install was built with Stratum V2; keeping it (pass --disable-sv2 to build without)."
+fi
+if [[ "$BUILD_SV2" == true && "$SV2_REQUEST" != yes ]]; then
+    command -v pkg-config >/dev/null && pkg-config --exists libsodium || {
+        echo -e "${RED}Stratum V2 needs libsodium development files; install them or pass --disable-sv2.${NC}"
+        exit 1
+    }
+fi
+
 # Build from current directory
 echo "Building CashStratum..."
 
@@ -153,12 +199,36 @@ make clean 2>/dev/null || true
 
 # Build
 autoreconf -fiv
-# --disable-sv2: Stratum V2 is Bitcoin-only and its job-declaration protocol
-# has no BCH counterpart, so leave it out rather than have the build flip
-# depending on whether libsodium and the src/secp256k1 submodule happen to be
-# present on the host. Cap'n Proto mining IPC is likewise auto-detected and
-# stays off on a normal BCH box.
-./configure --prefix="$INSTALL_DIR/build" --disable-sv2
+# The default stays --disable-sv2, so the build does not flip depending on
+# whether libsodium and the src/secp256k1 sources happen to be present on the
+# host. --sv2 enables the Stratum V2 Mining Protocol. Job Declaration has no
+# BCH node validation path, so it is left unconfigured. Cap'n Proto mining IPC
+# is likewise auto-detected and stays off on a normal BCH box.
+if [[ "$BUILD_SV2" == true ]]; then
+    # A release tarball ships src/secp256k1 as a plain tree; a git checkout
+    # carries it as a submodule that must be fetched first.
+    secp_header=src/secp256k1/include/secp256k1_ellswift.h
+    if [[ ! -f "$secp_header" && -e .git ]]; then
+        git submodule update --init src/secp256k1
+    fi
+    if [[ ! -f "$secp_header" ]]; then
+        echo -e "${RED}Stratum V2 needs the src/secp256k1 sources.${NC}"
+        exit 1
+    fi
+    CONFIGURE_OUT=$(mktemp)
+    configure_rc=0
+    ./configure --prefix="$INSTALL_DIR/build" --enable-sv2 >"$CONFIGURE_OUT" 2>&1 || configure_rc=$?
+    cat "$CONFIGURE_OUT"
+    if [ "$configure_rc" -ne 0 ]; then rm -f "$CONFIGURE_OUT"; exit "$configure_rc"; fi
+    if ! grep -Fq 'SV2 (Stratum V2).....: yes' "$CONFIGURE_OUT"; then
+        rm -f "$CONFIGURE_OUT"
+        echo -e "${RED}Stratum V2 was requested but configure did not enable it; refusing to install.${NC}"
+        exit 1
+    fi
+    rm -f "$CONFIGURE_OUT"
+else
+    ./configure --prefix="$INSTALL_DIR/build" --disable-sv2
+fi
 make -j"$(getconf _NPROCESSORS_ONLN)"
 
 if [ ! -f "src/ckpool" ]; then
@@ -174,6 +244,11 @@ make install
 
 # Create installation directory structure
 mkdir -p "$INSTALL_DIR"/{logs,users,pool,data}
+if [[ "$BUILD_SV2" == true ]]; then
+    : > "$INSTALL_DIR/.sv2-build"
+else
+    rm -f "$INSTALL_DIR/.sv2-build"
+fi
 mkdir -p "$INSTALL_DIR/logs/shares"
 
 # Copy binaries to main directory for easy access
@@ -247,6 +322,22 @@ cat > "$INSTALL_DIR/cashstratum.conf" << CONF_EOF
 CONF_EOF
 )
 chmod 600 "$INSTALL_DIR/cashstratum.conf"
+fi
+
+# A Stratum V2 build keeps its Noise keys under the install directory instead of
+# the socket directory in /tmp, which a reboot empties. Only absent settings are
+# added; values and key files the operator already has are left alone.
+if [[ "$BUILD_SV2" == true ]]; then
+    persist_rc=0
+    python3 "$CURRENT_DIR/scripts/sv2-persist-keys.py" --conf "$INSTALL_DIR/cashstratum.conf" \
+        --key-dir "$INSTALL_DIR/sv2" --disk-dir "$INSTALL_DIR/sv2" --legacy-dir /tmp/cashstratum \
+        || persist_rc=$?
+    case $persist_rc in
+        0) ;;
+        # 3: configuration not parseable, left unchanged. The install still succeeds.
+        3) echo -e "${YELLOW}Warning: Stratum V2 key paths were NOT added to $INSTALL_DIR/cashstratum.conf; set sv2_authority_key and sv2_static_key by hand.${NC}" ;;
+        *) exit "$persist_rc" ;;
+    esac
 fi
 
 # Create start script

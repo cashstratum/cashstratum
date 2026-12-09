@@ -13,7 +13,8 @@ ROOT = Path(__file__).resolve().parents[1]
 source = (ROOT / 'src/connector.c').read_text()
 start = source.index('static bool parse_client_msg(')
 end = source.index('\nstatic client_instance_t *ref_client_by_id', start)
-parser = source[start:end]
+sizer = source.index('static unsigned long client_max_msgsize(')
+parser = source[sizer:sizer + source[sizer:].index('\n}\n') + 3] + '\n' + source[start:end]
 HARNESS = r'''
 #include <assert.h>
 #include <errno.h>
@@ -29,6 +30,7 @@ HARNESS = r'''
 #include "dropreason.h"
 #define MAX_MSGSIZE 1024
 #define MAX_REMOTE_MSGSIZE (16 * 1024 * 1024)
+#define MAX_PASSTHROUGH_MSGSIZE (1024 * 1024)
 #define likely(x) (x)
 #define unlikely(x) (x)
 #define LOGNOTICE(...) ((void)0)

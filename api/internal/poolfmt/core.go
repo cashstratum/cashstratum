@@ -96,6 +96,19 @@ func NormalizeAddress(s string) string {
 	return addrPrefix.ReplaceAllString(s, "")
 }
 
+// UnknownSolver is what the stratifier logs in place of a worker name when
+// an SV2/JD block is solved without one.
+const UnknownSolver = "(unknown)"
+
+// SolverName returns the finder named on a solve line, or "" when the line
+// carries the UnknownSolver placeholder, so an unnamed solve has no finder.
+func SolverName(w string) string {
+	if w == UnknownSolver {
+		return ""
+	}
+	return w
+}
+
 // SplitWorker splits "address.rig" at the first dot. Addresses never contain
 // dots, so everything after it is the rig name. A name without a dot has an
 // empty rig.

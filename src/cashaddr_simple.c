@@ -1,7 +1,7 @@
 /*
  * Simplified CashAddr decoder for Bitcoin Cash
  * Based on asicseer-pool implementation approach
- * Focuses only on extracting hash160 from CashAddr format
+ * Decodes the hash a payout script needs from a CashAddr, and encodes one back
  */
 
 #define _GNU_SOURCE  /* For asprintf */
@@ -11,6 +11,7 @@
 #include <ctype.h>
 #include <stdio.h>
 #include "libckpool.h"
+#include "cashaddr_simple.h"
 
 static const int8_t CHARSET_REV[128] = {
     -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
@@ -23,10 +24,11 @@ static const int8_t CHARSET_REV[128] = {
      1,  0,  3, 16, 11, 28, 12, 14,  6,  4,  2, -1, -1, -1, -1, -1
 };
 
-/* Longest string these log lines ever need to show. A CashAddr is 42 chars
- * without a prefix and 54 with "bitcoincash:"; anything longer is already
- * malformed, so truncating is not losing information a reader wants. */
-#define ADDR_LOG_MAX 64
+/* Longest string these log lines ever need to show. The longest accepted
+ * CashAddr, a P2SH32, is 61 chars without a prefix and 73 with
+ * "bitcoincash:"; anything longer is already malformed, so truncating is not
+ * losing information a reader wants. */
+#define ADDR_LOG_MAX 80
 
 /* Copy addr into out, replacing every byte that is not printable ASCII with
  * '?', and truncating past ADDR_LOG_MAX.
@@ -119,7 +121,7 @@ static bool case_is_consistent(const char *s)
     return !(has_lower && has_upper);
 }
 
-/* Extract hash160 from CashAddr, verifying the checksum and the network
+/* Extract the hash from a CashAddr, verifying the checksum and the network
  * prefix against expected_prefix (e.g. "bitcoincash", "bchtest", "bchreg").
  *
  * A prefixed address (foo:payload) must have a prefix that matches
@@ -130,11 +132,14 @@ static bool case_is_consistent(const char *s)
  * The whole address (prefix and payload) must be either all-lowercase or
  * all-uppercase -- mixed case is rejected. Uppercase input is lowercased
  * for decoding after the case check passes.
+ *
+ * Only (P2PKH, 20 bytes), (P2SH, 20 bytes) and (P2SH, 32 bytes) are
+ * accepted, and the version byte's size bits must match the payload length.
  */
 bool cashaddr_decode_checked(const char *addr, const char *expected_prefix,
-			      uint8_t *hash160, bool *is_p2sh)
+			     uint8_t *hash, size_t *hash_len, bool *is_p2sh)
 {
-    if (!addr || !expected_prefix || !hash160 || !is_p2sh) return false;
+    if (!addr || !expected_prefix || !hash || !hash_len || !is_p2sh) return false;
 
     /* Reject mixed-case input before doing anything else */
     if (!case_is_consistent(addr)) {
@@ -252,55 +257,128 @@ bool cashaddr_decode_checked(const char *addr, const char *expected_prefix,
         return false;
     }
 
-    /* First byte is version/type byte */
-    if (decoded_len < 21) {  /* version + 20 bytes hash */
-        LOGDEBUG("Decoded length too short: %zu (expected at least 21)", decoded_len);
-        return false;
-    }
-
-    /* Verify we have exactly 20 bytes for hash160 (only hash160-sized
-     * P2PKH/P2SH outputs are supported) */
-    if (decoded_len != 21) {
-        LOGDEBUG("Invalid decoded length: %zu (expected 21 for hash160)", decoded_len);
-        return false;
-    }
-
-    /* Extract version byte */
-    uint8_t version = decoded[0];
-
     /* Version byte format for CashAddr:
      * Bit 7: reserved, must be zero
      * Bits 3-6: type (0 = P2PKH, 1 = P2SH)
-     * Bits 0-2: size encoding
-     */
+     * Bits 0-2: size encoding (0 = 160 bits, 3 = 256 bits, ...)
+     *
+     * Only three (type, size) pairs pay a script this pool can build and a
+     * wallet can spend: P2PKH/160, P2SH/160 and P2SH/256. The size bits are
+     * checked against the payload actually carried, so a payload whose
+     * version claims a different size than it has is rejected rather than
+     * read at whatever length it happens to be. */
+    if (decoded_len < 1) {
+        LOGDEBUG("Decoded payload is empty");
+        return false;
+    }
+
+    uint8_t version = decoded[0];
+    size_t payload_hash_len = decoded_len - 1;
+
     if (version & 0x80) {
         LOGDEBUG("CashAddr version byte reserved bit set: 0x%02x", version);
         return false;
     }
 
     uint8_t type = (version >> 3) & 0x0f;
-    if (type != 0 && type != 1) {
-        LOGDEBUG("Unsupported CashAddr type: %u", type);
+    uint8_t size_bits = version & 0x07;
+
+    if (type == 0 && size_bits == 0 && payload_hash_len == 20) {
+        *is_p2sh = false;
+    } else if (type == 1 && size_bits == 0 && payload_hash_len == 20) {
+        *is_p2sh = true;
+    } else if (type == 1 && size_bits == 3 && payload_hash_len == 32) {
+        *is_p2sh = true;
+    } else {
+        LOGDEBUG("Unsupported CashAddr: type %u, size bits %u, %zu byte hash",
+                 type, size_bits, payload_hash_len);
         return false;
     }
-    *is_p2sh = (type == 1);
 
-    /* Copy the hash160 (skip version byte) */
-    memcpy(hash160, decoded + 1, 20);
+    memcpy(hash, decoded + 1, payload_hash_len);
+    *hash_len = payload_hash_len;
 
-    /* Log what we extracted */
-    char hash_hex[41];
-    __bin2hex(hash_hex, hash160, 20);
-    LOGDEBUG("Extracted hash160: %s (P2SH: %s)", hash_hex, *is_p2sh ? "true" : "false");
+    char hash_hex[CASHADDR_HASH_MAX * 2 + 1];
+    __bin2hex(hash_hex, hash, payload_hash_len);
+    LOGDEBUG("Extracted %zu byte hash: %s (P2SH: %s)", payload_hash_len, hash_hex,
+             *is_p2sh ? "true" : "false");
 
     return true;
 }
 
-/* Extract hash160 from CashAddr - simplified version, defaults to the
- * mainnet "bitcoincash" prefix. Thin wrapper kept for existing callers. */
-bool cashaddr_decode_simple(const char *addr, uint8_t *hash160, bool *is_p2sh)
+/* cashaddr_decode_checked() against the mainnet "bitcoincash" prefix. */
+bool cashaddr_decode_simple(const char *addr, uint8_t *hash, size_t *hash_len,
+                            bool *is_p2sh)
 {
-    return cashaddr_decode_checked(addr, "bitcoincash", hash160, is_p2sh);
+    return cashaddr_decode_checked(addr, "bitcoincash", hash, hash_len, is_p2sh);
+}
+
+static const char CHARSET[] = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+
+bool cashaddr_encode(char *out, size_t outlen, const char *prefix, bool is_p2sh,
+                     const uint8_t *hash, size_t hash_len)
+{
+    uint8_t payload8[1 + CASHADDR_HASH_MAX];
+    uint8_t values[24 + 1 + 53 + 8]; /* prefix, separator, data, checksum */
+    size_t prefix_len, payload_len, nvals = 0, ndata = 0, need, i;
+    uint32_t acc = 0;
+    uint64_t mod;
+    int bits = 0;
+    char *p;
+
+    if (!out || !prefix || !hash)
+        return false;
+    if (hash_len == 20)
+        payload8[0] = is_p2sh ? 0x08 : 0x00;
+    else if (hash_len == 32 && is_p2sh)
+        payload8[0] = 0x0b;
+    else
+        return false;
+    prefix_len = strlen(prefix);
+    if (!prefix_len || prefix_len > 24)
+        return false;
+    memcpy(payload8 + 1, hash, hash_len);
+    payload_len = 1 + hash_len;
+
+    for (i = 0; i < prefix_len; i++) {
+        char c = (char)tolower((unsigned char)prefix[i]);
+
+        if (c < 'a' || c > 'z')
+            return false;
+        values[nvals++] = (uint8_t)c & 0x1f;
+    }
+    values[nvals++] = 0;
+    for (i = 0; i < payload_len; i++) {
+        acc = (acc << 8) | payload8[i];
+        bits += 8;
+        while (bits >= 5) {
+            bits -= 5;
+            values[nvals++] = (acc >> bits) & 0x1f;
+            ndata++;
+        }
+    }
+    if (bits > 0) {
+        values[nvals++] = (acc << (5 - bits)) & 0x1f;
+        ndata++;
+    }
+    for (i = 0; i < 8; i++)
+        values[nvals + i] = 0;
+    /* polymod() here omits the spec's final XOR 1, so apply it */
+    mod = polymod(values, nvals + 8) ^ 1;
+
+    need = prefix_len + 1 + ndata + 8 + 1;
+    if (outlen < need)
+        return false;
+    p = out;
+    for (i = 0; i < prefix_len; i++)
+        *p++ = (char)tolower((unsigned char)prefix[i]);
+    *p++ = ':';
+    for (i = 0; i < ndata; i++)
+        *p++ = CHARSET[values[prefix_len + 1 + i]];
+    for (i = 0; i < 8; i++)
+        *p++ = CHARSET[(mod >> (5 * (7 - i))) & 0x1f];
+    *p = '\0';
+    return true;
 }
 
 /* Build P2PKH script from hash160 */
@@ -325,20 +403,33 @@ int hash160_to_p2sh_script(uint8_t *script, const uint8_t *hash160)
     return 23;
 }
 
+/* Build P2SH32 script from a 32-byte script hash */
+int hash256_to_p2sh32_script(uint8_t *script, const uint8_t *hash256)
+{
+    script[0] = 0xaa;  /* OP_HASH256 */
+    script[1] = 0x20;  /* Push 32 bytes */
+    memcpy(&script[2], hash256, 32);
+    script[34] = 0x87; /* OP_EQUAL */
+    return 35;
+}
+
 /* Simple CashAddr to script converter */
 int cashaddr_to_script(const char *addr, uint8_t *script)
 {
-    uint8_t hash160[20];
+    uint8_t hash[CASHADDR_HASH_MAX];
+    size_t hash_len = 0;
     bool is_p2sh;
-    
-    if (!cashaddr_decode_simple(addr, hash160, &is_p2sh)) {
-        LOGWARNING("Failed to decode CashAddr: %s", addr);
+
+    if (!cashaddr_decode_simple(addr, hash, &hash_len, &is_p2sh)) {
+        LOGWARNING("Failed to decode CashAddr");
         return 0;
     }
-    
-    if (is_p2sh) {
-        return hash160_to_p2sh_script(script, hash160);
-    } else {
-        return hash160_to_p2pkh_script(script, hash160);
-    }
+
+    if (is_p2sh && hash_len == 32)
+        return hash256_to_p2sh32_script(script, hash);
+    if (hash_len != 20)
+        return 0;
+    if (is_p2sh)
+        return hash160_to_p2sh_script(script, hash);
+    return hash160_to_p2pkh_script(script, hash);
 }

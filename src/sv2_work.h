@@ -36,27 +36,59 @@ struct sv2_work_snap {
  * If instance_id is non-zero and btcsolo, coinb2 is that user's generation. */
 bool stratifier_sv2_snapshot_work(struct sv2_work_snap *out, int64_t instance_id);
 
+/* For sending work to many channels at once: copy what they have in common
+ * from the current workbase once, holding it until stratifier_sv2_put_base().
+ * Then for each, stratifier_sv2_user_work() fills in a copy of that base for
+ * its session, with the merkle root of a standard channel's coinbase if
+ * merkle_root is given. */
+bool stratifier_sv2_get_base(struct sv2_work_snap *out, void **wbref);
+bool stratifier_sv2_user_work(void *wbref, int64_t instance_id, struct sv2_work_snap *snap,
+			      uint8_t merkle_root[32]);
+void stratifier_sv2_put_base(void *wbref);
+
 /* Allocate a unique extranonce prefix of len bytes (2-8) from the same
  * global enonce1 counter SV1 clients use, guaranteeing no overlap between
  * any SV1 client or SV2 channel on the same workbase. False if stratifier
  * is not yet initialised. */
 bool stratifier_sv2_alloc_enonce1(uint8_t *out, int len);
 
-/* Create authorised stratum_instance for an SV2 channel. On success fills
- * *out_instance_id. Returns false if auth rejected (e.g. invalid solo address). */
+/* If username is an existing address based user, get its script type. */
+bool stratifier_user_address(const char *username, bool *script, bool *segwit);
+
+/* Can the account in user_identity be looked up without asking bitcoind? If
+ * not, stratifier_sv2_open_session() may block on it for a long time. */
+bool stratifier_sv2_identity_resolved(const char *user_identity);
+
+/* The per-miner difficulty floor for a channel: the useragent_diff table
+ * matched against useragent (the connection's SetupConnection strings), else
+ * mindiff_overrides matched against the worker name in user_identity, both
+ * replaced by requested_diff, a d= request from the user_identity (0 for
+ * none), which also sets *pinned. Clamped to [mindiff, maxdiff], with V1's
+ * precedence; 0 when nothing applies. */
+int64_t stratifier_sv2_miner_floor(const char *useragent, const char *user_identity,
+				   int64_t requested_diff, bool *pinned);
+
+/* Create authorised stratum_instance for an SV2 channel. floor is the
+ * channel's difficulty floor (highdiff port or per-miner, 0 for none), which
+ * vardiff keeps the session at or above; pinned, from a d= request, fixes the
+ * session's difficulty instead, so vardiff leaves it alone. On success fills
+ * *out_instance_id. Returns false if auth rejected (e.g. invalid solo
+ * address). */
 bool stratifier_sv2_open_session(int64_t connector_id, uint32_t channel_id,
 				 const char *user_identity, const char *address,
 				 int server, const uint8_t *enonce1, int enonce1_len,
-				 double diff, int64_t *out_instance_id);
+				 double diff, int64_t floor, bool pinned,
+				 int64_t *out_instance_id);
 
-/* Tear down stratum instance created for SV2. */
-void stratifier_sv2_close_session(int64_t instance_id);
+/* Tear down stratum instance created for SV2. reason is the enum drop_reason
+ * the session goes for; DR_OTHER when none is known. */
+void stratifier_sv2_close_session(int64_t instance_id, int reason);
 
 /* Validate + account a share. nonce2hex NULL => all-zero enonce2 (standard).
  * For extended, pass hex of client extranonce (length = enonce2varlen*2). */
 bool stratifier_sv2_submit_share(int64_t instance_id, int64_t workbase_id,
 				 uint32_t ntime, uint32_t nonce, uint32_t version,
-				 const char *nonce2hex,
+				 const char *nonce2hex, double job_diff,
 				 char *errbuf, size_t errbufsz, double *sdiff_out);
 
 /* Compute merkle root (header byte order) for instance's enonce1 on current wb. */
@@ -71,12 +103,15 @@ bool stratifier_sv2_merkle_root(int64_t instance_id, uint8_t merkle_root_le[32],
 bool stratifier_sv2_tip_for_jd(uint32_t *version_out, uint32_t *ntime_out,
 			       uint32_t *nbits_out, uint8_t prevhash_header[32]);
 
+bool stratifier_sv2_custom_tip(uint8_t prev[32], uint32_t *nbits,
+				uint32_t *mintime, int *height, int64_t *wb_id);
+
 /* Account a share whose PoW hash was already validated by the caller (e.g.
  * custom-job path). hash is the double-SHA256 share hash; sdiff its difficulty.
  * wb_id is used for duplicate-share tracking (0 = current tip).
  * If network_diff_met is non-NULL, set when sdiff meets network difficulty. */
 bool stratifier_sv2_account_share(int64_t instance_id, int64_t workbase_id,
-				  const unsigned char hash[32], double sdiff,
+				  const unsigned char hash[32], double sdiff, double job_diff,
 				  char *errbuf, size_t errbufsz,
 				  bool *network_diff_met);
 

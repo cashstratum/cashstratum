@@ -591,6 +591,7 @@ int _open_unix_client(const char *server_path, const char *file, const char *fun
 int wait_close(int sockd, int timeout);
 int wait_read_select(int sockd, float timeout);
 int read_length(int sockd, void *buf, int len);
+int read_length_timeout(int sockd, void *buf, int len, int timeout);
 /* Largest message accepted over the unix socket IPC. Control plane messages
  * are tiny; a block submission carries the full block as hex and is the
  * largest, at roughly 8MB for a full mainnet block, so leave ample headroom. */
@@ -630,14 +631,25 @@ size_t round_up_page(size_t len);
 extern const int hex2bin_tbl[];
 void __bin2hex(void *vs, const void *vp, size_t len);
 void *bin2hex(const void *vp, size_t len);
+/* Shared SV1/SV2 identity rules; NULL means the worker name is valid. */
+const char *workername_error(const char *workername);
+
 bool _validhex(const char *buf, const char *file, const char *func, const int line);
 #define validhex(buf) _validhex(buf, __FILE__, __func__, __LINE__)
+/* Parse a version_mask config string: 1 to 8 hex digits, either case, no
+ * prefix. Odd lengths are fine ("0", "e000"). Returns false and leaves *out
+ * untouched on anything else. */
+bool parse_version_mask(const char *str, uint32_t *out);
 bool _hex2bin(void *p, const void *vhexstr, size_t len, const char *file, const char *func, const int line);
 #define hex2bin(p, vhexstr, len) _hex2bin(p, vhexstr, len, __FILE__, __func__, __LINE__)
 char *http_base64(const char *src);
+void address_source(char source[INET6_ADDRSTRLEN], const char *address);
+char *bin2base64(const uchar *src, const size_t len);
+uchar *base642bin(const char *src, size_t *outlen);
 void b58tobin(char *b58bin, const char *b58);
 int safecmp(const char *a, const char *b);
 bool cmdmatch(const char *buf, const char *cmd);
+char *cmd_arg(char *buf, const size_t len);
 
 /* Classification of a BCH address string. Both cashaddr and legacy
  * (Base58Check) variants are classified and script-constructed locally --
@@ -648,19 +660,33 @@ typedef enum {
 	BCH_ADDR_CASHADDR_P2PKH,
 	BCH_ADDR_CASHADDR_P2SH,
 	BCH_ADDR_LEGACY_P2PKH,
-	BCH_ADDR_LEGACY_P2SH
+	BCH_ADDR_LEGACY_P2SH,
+	/* CashAddr P2SH with a 32-byte hash: pays OP_HASH256 <32> OP_EQUAL.
+	 * There is no legacy form of it. */
+	BCH_ADDR_CASHADDR_P2SH32
 } bch_addr_type_t;
+
+/* Largest output script bch_address_to_script() writes: 35 bytes, P2SH32. */
+#define BCH_ADDR_SCRIPT_MAX 35
 
 /* Classify addr as cashaddr (prefixed or bare) or legacy Base58Check,
  * fully locally verified (checksum, prefix/version byte). cashaddr_prefix
  * is the expected network prefix ("bitcoincash", "bchtest" or "bchreg"),
  * also used to select mainnet vs testnet/regtest legacy version bytes.
- * On a valid address, fills hash160 (20 bytes) and returns the matching
- * type; returns BCH_ADDR_INVALID otherwise. */
-bch_addr_type_t bch_classify_address(const char *addr, const char *cashaddr_prefix, uint8_t hash160[20]);
+ * hash must hold CASHADDR_HASH_MAX (32) bytes. On a valid address, fills
+ * hash and *hash_len (20, or 32 for BCH_ADDR_CASHADDR_P2SH32) and returns
+ * the matching type; returns BCH_ADDR_INVALID otherwise. */
+bch_addr_type_t bch_classify_address(const char *addr, const char *cashaddr_prefix,
+				     uint8_t hash[32], size_t *hash_len);
 
-/* Classify addr and write its P2PKH/P2SH output script to out (must hold
- * at least 25 bytes). Returns the script length, or 0 if addr is invalid. */
+/* True if addr has the shape of a cashaddr: a known network prefix and ':',
+ * or a bare string exactly as long as a supported bare cashaddr (42 or 61
+ * characters). Says nothing about whether it decodes. */
+bool bch_addr_is_cashaddr_shaped(const char *addr);
+
+/* Classify addr and write its P2PKH/P2SH/P2SH32 output script to out (must
+ * hold at least BCH_ADDR_SCRIPT_MAX bytes). Returns the script length, or 0
+ * if addr is invalid. */
 int bch_address_to_script(char *out, const char *addr, const char *cashaddr_prefix);
 
 /* Set/get the process-wide active CashAddr network prefix used by

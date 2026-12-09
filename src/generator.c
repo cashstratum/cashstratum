@@ -40,6 +40,10 @@ struct notify_instance {
 	UT_hash_handle hh;
 	int64_t id64;
 
+	/* The upstream it came from, and its others */
+	struct notify_source *source;
+	struct notify_instance *source_prev, *source_next;
+
 	char prevhash[68];
 	yyjson_mut_doc *jobid;
 	char *coinbase1;
@@ -62,6 +66,7 @@ struct notify_instance {
 	 * is rotated by the receive thread under no lock at all. A share arrives
 	 * on a different thread, so it must not chase ring memory.
 	 */
+	double sv2_diff;	/* upstream difficulty of this specific job */
 	bool sv2_custom;
 	struct sv2_jdc_template *sv2_tmpl;	/* reference held */
 	/* Declared-form coinbase either side of the extranonce hole, for a local
@@ -74,10 +79,20 @@ struct notify_instance {
 	 * notify and a share on it cannot rebuild a different coinbase. */
 	uint8_t sv2_en_prefix[SV2_MAX_B0_32];
 	uint8_t sv2_en_prefix_len;
+	/* The channel's zero pad after the prefix, also baked into coinbase1 */
+	uint16_t sv2_pad_len;
 #endif
 };
 
 typedef struct notify_instance notify_instance_t;
+
+/* The notifies from one upstream connection, oldest first */
+struct notify_source {
+	UT_hash_handle hh;
+	int64_t key;		/* proxy id << 32 | subproxy id */
+	notify_instance_t *head;
+	int count;
+};
 
 typedef struct proxy_instance proxy_instance_t;
 
@@ -106,7 +121,11 @@ struct pass_msg {
 	proxy_instance_t *proxy;
 	connsock_t *cs;
 	char *msg;
+	int64_t len;
 };
+
+/* Most a passthrough may have waiting for its upstream to read */
+#define PASSSEND_MAX_BYTES	(16 << 20)
 
 typedef struct pass_msg pass_msg_t;
 typedef struct cs_msg cs_msg_t;
@@ -128,11 +147,13 @@ static const char *proxy_status[] = {
 struct proxy_instance {
 	UT_hash_handle hh; /* Proxy list */
 	UT_hash_handle sh; /* Subproxy list */
-	proxy_instance_t *next; /* For dead proxy list */
-	proxy_instance_t *prev; /* For dead proxy list */
+	proxy_instance_t *next; /* For dead and retiring proxy lists */
+	proxy_instance_t *prev; /* For dead and retiring proxy lists */
+	time_t retired;		/* When it went on the retiring list */
 
 	connsock_t cs;
 	bool passthrough;
+	bool sv2_passthrough; /* Upstream accepts SV2 frames over passthrough */
 	bool node;
 	int id; /* Proxy server id*/
 	int subid; /* Subproxy id */
@@ -200,6 +221,9 @@ struct proxy_instance {
 	pthread_t pth_precv;
 
 	ckmsgq_t *passsends;	// passthrough sends
+	/* Bytes queued on passsends, so an upstream that stops reading can't
+	 * have it grow without limit */
+	int64_t passsend_bytes;
 
 	char_entry_t *recvd_lines; /* Linked list of unprocessed messages */
 
@@ -224,6 +248,9 @@ struct generator_data {
 	mutex_t lock; /* Lock protecting linked lists */
 	proxy_instance_t *proxies; /* Hash list of all proxies */
 	proxy_instance_t *dead_proxies; /* Disabled proxies */
+	/* Disabled proxies other threads may still have, until they're
+	 * old enough to clear and put on dead_proxies to reuse */
+	proxy_instance_t *retiring_proxies;
 	int proxies_generated;
 	int subproxies_generated;
 
@@ -239,6 +266,7 @@ struct generator_data {
 
 	mutex_t notify_lock;
 	notify_instance_t *notify_instances;
+	struct notify_source *notify_sources;
 
 	mutex_t share_lock;
 	share_msg_t *shares;
@@ -683,28 +711,33 @@ static bool connect_proxy(connsock_t *cs, proxy_instance_t *proxy)
 }
 
 /* For some reason notify is buried at various different array depths so use
- * a reentrant function to try and find it. */
-static yyjson_val *find_notify(yyjson_val *val)
+ * a reentrant function to try and find it. The depth is bounded, as the
+ * upstream decides how deeply its arrays nest and each level takes stack. */
+#define MAX_NOTIFY_DEPTH 8
+
+static yyjson_val *__find_notify(yyjson_val *val, const int depth)
 {
-	yyjson_val *ret = NULL;
-	int arr_size, i;
+	yyjson_val *ret = NULL, *arr_val;
+	yyjson_arr_iter iter;
 	const char *entry;
 
-	if (!yyjson_is_arr(val))
+	if (depth > MAX_NOTIFY_DEPTH || !yyjson_is_arr(val))
 		return NULL;
-	arr_size = yyjson_arr_size(val);
-	entry = yyjson_get_str(yyjson_arr_get(val, 0));
+	entry = yyjson_get_str(yyjson_arr_get_first(val));
 	if (cmdmatch(entry, "mining.notify"))
 		return val;
-	for (i = 0; i < arr_size; i++) {
-		yyjson_val *arr_val;
-
-		arr_val = yyjson_arr_get(val, i);
-		ret = find_notify(arr_val);
+	yyjson_arr_iter_init(val, &iter);
+	while ((arr_val = yyjson_arr_iter_next(&iter))) {
+		ret = __find_notify(arr_val, depth + 1);
 		if (ret)
 			break;
 	}
 	return ret;
+}
+
+static yyjson_val *find_notify(yyjson_val *val)
+{
+	return __find_notify(val, 0);
 }
 
 /* Get stored line in the proxy linked list of messages if any exist or NULL */
@@ -822,6 +855,11 @@ retry:
 		goto out;
 	}
 	string = yyjson_get_str(tmp);
+	/* Whole bytes of hex, or it can't be converted */
+	if (strlen(string) && (strlen(string) % 2 || !validhex(string))) {
+		LOGWARNING("Invalid enonce1 %s in parse_subscribe", string);
+		goto out;
+	}
 	old = proxi->enonce1;
 	proxi->enonce1 = strdup(string);
 	free(old);
@@ -963,6 +1001,10 @@ static bool passthrough_stratum(connsock_t *cs, proxy_instance_t *proxi)
 		goto out;
 	}
 	proxi->passthrough = true;
+	/* Upstreams new enough to carry SV2 frames say so in the reply */
+	proxi->sv2_passthrough = yyjson_is_true(yyjson_obj_get(yyjson_doc_get_root(val), "sv2"));
+	if (proxi->sv2_passthrough)
+		LOGNOTICE("Passthrough upstream %d:%s accepts SV2 clients", proxi->id, proxi->url);
 out:
 	if (val)
 		yyjson_doc_free(val);
@@ -1107,6 +1149,16 @@ bool generator_alive(void)
 	return gdata && gdata->current_si;
 }
 
+/* Can generator_checkaddr() answer for addr without asking bitcoind? BCH
+ * addresses are classified locally by validate_address(), so it always can. */
+bool generator_addr_resolved(const char *addr)
+{
+	(void)addr;
+	return true;
+}
+
+/* Never blocks: validate_address() decodes CashAddr and legacy addresses
+ * locally without a node round trip. */
 bool generator_checkaddr(const char *addr, bool *script, bool *segwit)
 {
 	gdata_t *gdata = ckpool.gdata;
@@ -1156,6 +1208,14 @@ out:
 	return ret;
 }
 
+uint32_t generator_get_block_mintime(const char *hash)
+{
+	gdata_t *gdata = ckpool.gdata;
+	server_instance_t *si = gdata ? gdata->current_si : NULL;
+
+	return si ? get_block_mintime(&si->cs, hash) : 0;
+}
+
 char *generator_get_txn(const char *hash)
 {
 	gdata_t *gdata = ckpool.gdata;
@@ -1172,6 +1232,83 @@ char *generator_get_txn(const char *hash)
 	ret = get_txn(cs, hash);
 out:
 	return ret;
+}
+
+static void clear_notify(notify_instance_t *ni);
+
+/* Clear a list of removed notifies, chained by hh.next. Not under
+ * notify_lock, as releasing a template can wait on the mining IPC. */
+static void clear_notifies(notify_instance_t *dead)
+{
+	while (dead) {
+		notify_instance_t *ni = dead;
+
+		dead = (notify_instance_t *)ni->hh.next;
+		clear_notify(ni);
+	}
+}
+
+/* Caller holds notify_lock. Unhash ni and put it on the dead list. */
+static void __del_notify(gdata_t *gdata, notify_instance_t *ni, notify_instance_t **dead)
+{
+	struct notify_source *source = ni->source;
+
+	HASH_DEL(gdata->notify_instances, ni);
+	DL_DELETE2(source->head, ni, source_prev, source_next);
+	if (!--source->count) {
+		HASH_DEL(gdata->notify_sources, source);
+		free(source);
+	}
+	ni->source = NULL;
+	ni->hh.next = *dead;
+	*dead = ni;
+}
+
+/* Give ni from proxi its id and add it. They're aged after 10 minutes, but
+ * an upstream sending notify after notify could make any number meanwhile,
+ * so drop its oldest beyond as many as the stratifier keeps for it. Counted
+ * for each upstream connection, so one can't push out another's work. Only
+ * ever found under notify_lock, but its caller then sends it unlocked, which
+ * is safe as only its own upstream's later notifies, which its caller's
+ * thread adds, could push it out. */
+static void add_notify(gdata_t *gdata, proxy_instance_t *proxi, notify_instance_t *ni)
+{
+	int64_t key = (int64_t)proxi->id << 32 | (uint32_t)proxi->subid;
+	notify_instance_t *dead = NULL;
+	struct notify_source *source;
+
+	mutex_lock(&gdata->notify_lock);
+	ni->id64 = gdata->proxy_notify_id++;
+	HASH_ADD_I64(gdata->notify_instances, id64, ni);
+	HASH_FIND_I64(gdata->notify_sources, &key, source);
+	if (!source) {
+		source = ckzalloc(sizeof(*source));
+		source->key = key;
+		HASH_ADD_I64(gdata->notify_sources, key, source);
+	}
+	ni->source = source;
+	DL_APPEND2(source->head, ni, source_prev, source_next);
+	source->count++;
+	while (source->count > MAX_WORKBASES)
+		__del_notify(gdata, source->head, &dead);
+	mutex_unlock(&gdata->notify_lock);
+	clear_notifies(dead);
+}
+
+/* Remove notifies older than 10 minutes, keeping at least the last few */
+static void age_notifies(gdata_t *gdata, const time_t now)
+{
+	notify_instance_t *ni, *tmp, *dead = NULL;
+
+	mutex_lock(&gdata->notify_lock);
+	HASH_ITER(hh, gdata->notify_instances, ni, tmp) {
+		if (HASH_COUNT(gdata->notify_instances) < 3)
+			break;
+		if (ni->notify_time < now - 600)
+			__del_notify(gdata, ni, &dead);
+	}
+	mutex_unlock(&gdata->notify_lock);
+	clear_notifies(dead);
 }
 
 static bool parse_notify(proxy_instance_t *proxi, yyjson_val *val)
@@ -1230,11 +1367,19 @@ static bool parse_notify(proxy_instance_t *proxi, yyjson_val *val)
 			   proxi->id, proxi->subid);
 		goto out_free;
 	}
+	/* Or they'd be converted into partly unset binary */
+	if (unlikely(!validhex(prev_hash) || !validhex(bbversion) || !validhex(nbit) ||
+		     !validhex(ntime) || !validhex(coinbase1) ||
+		     (strlen(coinbase2) && !validhex(coinbase2)))) {
+		LOGWARNING("Proxy %d:%d received notify with invalid hex",
+			   proxi->id, proxi->subid);
+		goto out_free;
+	}
 	for (i = 0; i < merkles; i++) {
 		const char *merkle = yyjson_get_str(yyjson_arr_get(arr, i));
 
 		/* Each merkle hash is a fixed 64 hex char (32 byte) value */
-		if (unlikely(!merkle || strlen(merkle) != 64)) {
+		if (unlikely(!merkle || strlen(merkle) != 64 || !validhex(merkle))) {
 			LOGWARNING("Proxy %d:%d received notify with invalid merkle hash",
 				   proxi->id, proxi->subid);
 			goto out_free;
@@ -1272,11 +1417,7 @@ static bool parse_notify(proxy_instance_t *proxi, yyjson_val *val)
 	ret = true;
 	ni->notify_time = time(NULL);
 
-	/* Add the notify instance to the parent proxy list, not the subproxy */
-	mutex_lock(&gdata->notify_lock);
-	ni->id64 = gdata->proxy_notify_id++;
-	HASH_ADD_I64(gdata->notify_instances, id64, ni);
-	mutex_unlock(&gdata->notify_lock);
+	add_notify(gdata, proxi, ni);
 
 	send_notify(proxi, ni);
 	goto out;
@@ -1349,9 +1490,10 @@ static bool send_pong(proxy_instance_t *proxi, yyjson_val *val)
 static void prepare_proxy(proxy_instance_t *proxi);
 
 #ifdef HAVE_SV2
-static void sv2_proxy_free(proxy_instance_t *proxi);
+static void sv2_proxy_reset(proxy_instance_t *proxi);
 static void sv2_proxy_submit_share(proxy_instance_t *proxi, yyjson_mut_val *val,
 				   int64_t client_id);
+static void sv2_proxy_share_solve(int proxyid, yyjson_mut_val *val);
 
 /* An upstream URL is Stratum V2 when its path carries a valid base58check pool
  * authority pubkey (spec 04 §4.7) — the presence of that key is what marks it
@@ -1425,6 +1567,8 @@ have_key:
 }
 #endif
 
+static void __clear_retired_proxies(gdata_t *gdata);
+
 /* Creates a duplicate instance or proxi to be used as a subproxy, ignoring
  * fields we don't use in the subproxy. */
 static proxy_instance_t *create_subproxy(gdata_t *gdata, proxy_instance_t *proxi,
@@ -1433,6 +1577,7 @@ static proxy_instance_t *create_subproxy(gdata_t *gdata, proxy_instance_t *proxi
 	proxy_instance_t *subproxy;
 
 	mutex_lock(&gdata->lock);
+	__clear_retired_proxies(gdata);
 	if (gdata->dead_proxies) {
 		/* Recycle an old proxy instance if one exists */
 		subproxy = gdata->dead_proxies;
@@ -1482,30 +1627,63 @@ static proxy_instance_t *__subproxy_by_id(proxy_instance_t *proxy, const int sub
 	return subproxy;
 }
 
-/* Add to the dead list to be recycled if possible */
+/* Seconds a disabled proxy is kept intact before being cleared for reuse, far
+ * longer than any thread that found it before it was disabled holds it */
+#define PROXY_RETIRE_SECS	60
+
+/* Caller holds gdata->lock. Clear proxies retired long enough ago that no
+ * thread still has them, and put them on the dead list to reuse. */
+static void __clear_retired_proxies(gdata_t *gdata)
+{
+	proxy_instance_t *proxy, *tmp;
+	time_t now = time(NULL);
+
+	DL_FOREACH_SAFE(gdata->retiring_proxies, proxy, tmp) {
+#ifdef HAVE_SV2
+		struct sv2_proxy *sv2p = proxy->sv2p;
+#endif
+
+		if (now - proxy->retired < PROXY_RETIRE_SECS)
+			continue;
+		DL_DELETE(gdata->retiring_proxies, proxy);
+		dealloc(proxy->enonce1);
+		dealloc(proxy->url);
+		dealloc(proxy->baseurl);
+		dealloc(proxy->auth);
+		dealloc(proxy->pass);
+		dealloc(proxy->enonce1bin);
+		/* connsock heap fields are not covered by the pointers above */
+		dealloc(proxy->cs.buf);
+		dealloc(proxy->cs.url);
+		dealloc(proxy->cs.port);
+		memset(proxy, 0, sizeof(proxy_instance_t));
+#ifdef HAVE_SV2
+		/* Kept for the life of the instance, see sv2_proxy_reset() */
+		proxy->sv2p = sv2p;
+#endif
+		DL_APPEND(gdata->dead_proxies, proxy);
+	}
+}
+
+/* Retire a disabled proxy, to be recycled once no thread can still have it.
+ * Senders, share submission and stats reach proxies without a reference, so
+ * clearing it at once could have them read freed fields or a reused proxy. */
 static void store_proxy(gdata_t *gdata, proxy_instance_t *proxy)
 {
-	LOGINFO("Recycling data from proxy %d:%d", proxy->id, proxy->subid);
+	LOGINFO("Retiring proxy %d:%d", proxy->id, proxy->subid);
 
-	mutex_lock(&gdata->lock);
-	dealloc(proxy->enonce1);
-	dealloc(proxy->url);
-	dealloc(proxy->baseurl);
-	dealloc(proxy->auth);
-	dealloc(proxy->pass);
-	dealloc(proxy->enonce1bin);
-	/* connsock heap fields are not covered by the pointers above */
-	dealloc(proxy->cs.buf);
-	dealloc(proxy->cs.url);
-	dealloc(proxy->cs.port);
 #ifdef HAVE_SV2
-	/* Free Noise/channel/job state before the instance is zeroed. */
-	sv2_proxy_free(proxy);
+	/* Its SV2 state is used under its own send_lock, so goes now. Not
+	 * under gdata->lock, as releasing its templates can wait on the
+	 * mining IPC. */
+	sv2_proxy_reset(proxy);
 #endif
+	mutex_lock(&gdata->lock);
 	/* Drop any half-sent reference so send_json_msgq cannot UAF. */
 	proxy->sending = NULL;
-	memset(proxy, 0, sizeof(proxy_instance_t));
-	DL_APPEND(gdata->dead_proxies, proxy);
+	proxy->retired = time(NULL);
+	DL_APPEND(gdata->retiring_proxies, proxy);
+	__clear_retired_proxies(gdata);
 	mutex_unlock(&gdata->lock);
 }
 
@@ -1824,6 +2002,10 @@ static void send_notify(proxy_instance_t *proxi, notify_instance_t *ni)
 			     "merklehash", merkle_arr, "bbversion", ni->bbversion,
 			     "nbit", ni->nbit, "ntime", ni->ntime,
 			     "clean", ni->clean);
+#ifdef HAVE_SV2
+	if (ni->sv2_diff > 0)
+		yyjson_mut_obj_add_real(doc, root, "sv2_job_diff", ni->sv2_diff);
+#endif
 	yyjson_mut_doc_set_root(doc, root);
 
 	msg = yyjson_mut_write(doc, 0, NULL);
@@ -2099,11 +2281,11 @@ static void stratifier_reconnect_client(const int64_t id)
 }
 
 /* Add a share to the gdata share hashlist. Returns the share id */
-static int add_share(gdata_t *gdata, const int64_t client_id, const double diff)
+static int64_t add_share(gdata_t *gdata, const int64_t client_id, const double diff)
 {
 	share_msg_t *share = ckzalloc(sizeof(share_msg_t)), *tmpshare;
 	time_t now;
-	int ret;
+	int64_t ret;
 
 	share->submit_time = now = time(NULL);
 	share->client_id = client_id;
@@ -2127,11 +2309,12 @@ static int add_share(gdata_t *gdata, const int64_t client_id, const double diff)
 static void submit_share(gdata_t *gdata, yyjson_mut_doc *doc)
 {
 	yyjson_mut_val *val = yyjson_mut_doc_get_root(doc);
+	bool have_id __maybe_unused = false;
 	proxy_instance_t *proxy, *proxi;
-	int id, subid, share_id;
 	bool success = false;
+	int64_t client_id, share_id;
+	int id, subid;
 	stratum_msg_t *msg;
-	int64_t client_id;
 
 	/* Get the client id so we can tell the stratifier to drop it if the
 	 * proxy it's bound to is not functional */
@@ -2143,6 +2326,7 @@ static void submit_share(gdata_t *gdata, yyjson_mut_doc *doc)
 		LOGWARNING("Got no proxy in share");
 		goto out;
 	}
+	have_id = true;
 	if (unlikely(!yyjson_mut_obj_get_int(&subid, val, "subproxy"))) {
 		LOGWARNING("Got no subproxy in share");
 		goto out;
@@ -2190,8 +2374,17 @@ static void submit_share(gdata_t *gdata, yyjson_mut_doc *doc)
 	mutex_unlock(&gdata->psend_lock);
 
 out:
-	if (!success)
+	if (!success) {
+#ifdef HAVE_SV2
+		/* Only SV2 upstreams carry custom jobs, and their shares never
+		 * hand the doc on, so this sees every share that might be a
+		 * custom job block: after any upstream copy has been sent, and
+		 * even when the upstream is dead or gone. */
+		if (have_id)
+			sv2_proxy_share_solve(id, val);
+#endif
 		yyjson_mut_doc_free(doc);
+	}
 }
 
 static void clear_notify(notify_instance_t *ni)
@@ -2405,7 +2598,8 @@ static void *proxy_send(void __maybe_unused *arg)
 	pthread_detach(pthread_self());
 
 	while (42) {
-		int proxyid = 0, subid = 0, share_id = 0;
+		int proxyid = 0, subid = 0;
+		int64_t share_id = 0;
 		proxy_instance_t *proxy, *subproxy;
 		yyjson_mut_val *root, *sroot, *jobid;
 		int64_t client_id = 0, id;
@@ -2454,7 +2648,7 @@ static void *proxy_send(void __maybe_unused *arg)
 			LOGWARNING("Failed to find client_id in proxy_send msg");
 			continue;
 		}
-		yyjson_mut_obj_get_int(&share_id, sroot, "id");
+		yyjson_mut_obj_get_int64(&share_id, sroot, "id");
 		proxy = proxy_by_id(gdata, proxyid);
 		if (unlikely(!proxy)) {
 			LOGWARNING("Proxysend for got message for non-existent proxy %d",
@@ -2484,7 +2678,7 @@ static void *proxy_send(void __maybe_unused *arg)
 			continue;
 		}
 
-		root = yyjson_mut_pack_val(doc, "{s[sosss]siss}", "params", subproxy->auth,
+		root = yyjson_mut_pack_val(doc, "{s[sosss]sIss}", "params", subproxy->auth,
 				jobid,
 				yyjson_mut_get_str(yyjson_mut_obj_get(sroot, "nonce2")),
 				yyjson_mut_get_str(yyjson_mut_obj_get(sroot, "ntime")),
@@ -2519,6 +2713,7 @@ static void passthrough_send(pass_msg_t *pm)
 		reconnect_generator();
 	}
 out:
+	__atomic_sub_fetch(&proxy->passsend_bytes, pm->len, __ATOMIC_RELAXED);
 	free(pm->msg);
 	free(pm);
 }
@@ -2530,7 +2725,36 @@ static void passthrough_add_send(proxy_instance_t *proxy, char *msg)
 	pm->proxy = proxy;
 	pm->cs = &proxy->cs;
 	pm->msg = msg;
+	pm->len = strlen(msg);
+	if (unlikely(__atomic_add_fetch(&proxy->passsend_bytes, pm->len, __ATOMIC_RELAXED) >
+		     PASSSEND_MAX_BYTES)) {
+		/* It's stopped reading, so drop it to reconnect, as the
+		 * clients whose messages are lost will need anyway */
+		__atomic_sub_fetch(&proxy->passsend_bytes, pm->len, __ATOMIC_RELAXED);
+		if (proxy->alive) {
+			LOGWARNING("Passthrough upstream %d has %d MiB unsent, reconnecting",
+				   proxy->id, PASSSEND_MAX_BYTES >> 20);
+			proxy->alive = false;
+			shutdown(proxy->cs.fd, SHUT_RDWR);
+			reconnect_generator();
+		}
+		free(msg);
+		free(pm);
+		return;
+	}
 	ckmsgq_add(proxy->passsends, pm);
+}
+
+/* Whether the current passthrough upstream accepts SV2 frames */
+bool generator_passthrough_sv2(void)
+{
+	gdata_t *gdata = ckpool.gdata;
+	proxy_instance_t *proxy;
+
+	if (unlikely(!gdata))
+		return false;
+	proxy = gdata->current_proxy;
+	return proxy && proxy->alive && proxy->sv2_passthrough;
 }
 
 void generator_add_send(yyjson_mut_doc *doc)
@@ -2624,6 +2848,7 @@ static void proxy_backoff(proxy_instance_t *proxy)
 /* One recent upstream job (extended). Kept so SetNewPrevHash can activate a
  * future job and so share submits can map our notify id back to job_id. */
 struct sv2_proxy_job {
+	double diff;
 	bool valid;
 	bool future;			/* min_ntime absent: awaiting SetNewPrevHash */
 	uint32_t job_id;		/* upstream U32 job id */
@@ -2632,10 +2857,13 @@ struct sv2_proxy_job {
 	uint32_t min_ntime;
 	uint8_t merkle_count;
 	uint8_t merkle_path[SV2_MAX_MERKLE_PATH][32];
-	/* coinb1 = coinbase_tx_prefix[0..cb_tx_prefix_len) ‖ extranonce_prefix */
+	/* coinb1 = coinbase_tx_prefix ‖ en_prefix ‖ pad zeros */
 	uint8_t *coinb1;
 	int coinb1len;
-	int cb_tx_prefix_len;		/* for rebuild on SetExtranoncePrefix */
+	/* The channel extranonce prefix when the job arrived: SetExtranoncePrefix
+	 * only applies to jobs sent after it (spec 5.3.10). */
+	uint8_t en_prefix[SV2_MAX_B0_32];
+	uint8_t en_prefix_len;
 	uint8_t *coinb2;		/* coinbase_tx_suffix */
 	int coinb2len;
 	/*
@@ -2655,7 +2883,11 @@ struct sv2_proxy_job {
 	uint16_t dcb_prefix_len, dcb_suffix_len;
 };
 
-/* A submitted share awaiting SubmitShares.Success/.Error, keyed by sequence. */
+/* Errors may follow success batches for higher sequences. Keep a bounded
+ * history for their individual difficulty; successes account explicit totals. */
+#define SV2_PROXY_MAX_UNANSWERED 4096
+#define SV2_PROXY_SHARE_HISTORY 65536
+#define SV2_PROXY_ACK_TIMEOUT 120
 struct sv2_pending_share {
 	uint32_t seq;
 	double diff;
@@ -2664,13 +2896,23 @@ struct sv2_pending_share {
 };
 
 struct sv2_proxy {
+	/* Lives as long as the struct; everything after it is per connection
+	 * state that sv2_proxy_reset() zeroes. */
+	mutex_t send_lock;		/* serialises outbound Noise encrypt + pending map */
+	/* Changed with send_lock held whenever the channel's extranonce layout
+	 * below changes, or the connection goes, so work built on an older
+	 * one can be refused. Kept across connections so a new one can never
+	 * repeat an old value. */
+	uint64_t layout_gen;
+	double target_diff;	/* target for future jobs, not active work */
 	sv2_noise_session_t *noise;
 	uint32_t channel_id;
 	bool channel_open;
 	uint32_t next_request_id;
 	uint32_t next_seq;		/* SubmitSharesExtended sequence */
-	mutex_t send_lock;		/* serialises outbound Noise encrypt + pending map */
-	struct sv2_pending_share *pending;	/* shares submitted, awaiting ack */
+	struct sv2_pending_share *pending; /* recent submissions, including batched successes */
+	uint32_t unanswered;
+	time_t last_share_response;
 
 	uint8_t extranonce_prefix[SV2_MAX_B0_32];	/* pool-assigned, into coinb1 */
 	uint8_t extranonce_prefix_len;
@@ -2733,6 +2975,77 @@ struct sv2_proxy {
 	size_t rx_len, rx_cap;
 };
 
+/* send_lock held for all ledger operations. Aggregate success counts cannot
+ * identify each accepted sequence: last_sequence_number is not a cumulative ACK. */
+static void sv2_proxy_clear_shares(struct sv2_proxy *sp)
+{
+	struct sv2_pending_share *ps, *tmp;
+
+	HASH_ITER(hh, sp->pending, ps, tmp) {
+		HASH_DEL(sp->pending, ps);
+		free(ps);
+	}
+}
+
+static bool sv2_proxy_track_share(struct sv2_proxy *sp, uint32_t seq, double diff,
+				  int64_t client_id, time_t now)
+{
+	struct sv2_pending_share *ps;
+
+	if (sp->unanswered >= SV2_PROXY_MAX_UNANSWERED ||
+	    (sp->unanswered && now - sp->last_share_response >= SV2_PROXY_ACK_TIMEOUT))
+		return false;
+	HASH_FIND(hh, sp->pending, &seq, sizeof(seq), ps);
+	if (ps)
+		return false;
+	if (HASH_COUNT(sp->pending) >= SV2_PROXY_SHARE_HISTORY) {
+		/* This is only rejection lookup history, not creditable work. A
+		 * response older than the history forces a reconnect below. */
+		ps = sp->pending;
+		HASH_DEL(sp->pending, ps);
+		free(ps);
+	}
+	ps = ckzalloc(sizeof(*ps));
+	ps->seq = seq;
+	ps->diff = diff;
+	ps->client_id = client_id;
+	HASH_ADD(hh, sp->pending, seq, sizeof(seq), ps);
+	if (!sp->unanswered++)
+		sp->last_share_response = now;
+	return true;
+}
+
+static bool sv2_proxy_accept_batch(struct sv2_proxy *sp,
+				   const struct sv2_submit_shares_success *ok, time_t now)
+{
+	if (ok->channel_id != sp->channel_id || !ok->new_submits_accepted_count ||
+	    ok->new_submits_accepted_count > sp->unanswered)
+		return false;
+	sp->unanswered -= ok->new_submits_accepted_count;
+	sp->last_share_response = now;
+	if (!sp->unanswered)
+		sv2_proxy_clear_shares(sp);
+	return true;
+}
+
+static bool sv2_proxy_reject_share(struct sv2_proxy *sp, uint32_t seq,
+				   double *diff, time_t now)
+{
+	struct sv2_pending_share *ps;
+
+	HASH_FIND(hh, sp->pending, &seq, sizeof(seq), ps);
+	if (!ps || !sp->unanswered)
+		return false;
+	*diff = ps->diff;
+	HASH_DEL(sp->pending, ps);
+	free(ps);
+	sp->unanswered--;
+	sp->last_share_response = now;
+	if (!sp->unanswered)
+		sv2_proxy_clear_shares(sp);
+	return true;
+}
+
 /* Release everything a job slot owns, leaving it zeroed. */
 static void sv2_proxy_job_clear(struct sv2_proxy_job *job)
 {
@@ -2747,8 +3060,17 @@ static void sv2_proxy_job_clear(struct sv2_proxy_job *job)
 	memset(job, 0, sizeof(*job));
 }
 
-static void sv2_proxy_free(proxy_instance_t *proxi)
+#define SV2_PROXY_STATE_OFS offsetof(struct sv2_proxy, target_diff)
+
+/* Clear an SV2 proxy's connection state for a reconnect or for recycling the
+ * instance. The allocation and its send_lock are kept for the life of the
+ * proxy instance rather than freed: share submission, the JD client and
+ * stats all reach proxi->sv2p from other threads without a reference, so it
+ * must never be freed from under them. The noise session and share ledger
+ * are torn down under send_lock, the lock other threads use them under. */
+static void sv2_proxy_reset(proxy_instance_t *proxi)
 {
+	struct sv2_jdc_template *tmpls[SV2_PROXY_JOBS + 1];
 	struct sv2_proxy *sp = proxi->sv2p;
 	struct sv2_pending_share *ps, *tmp;
 	int i;
@@ -2764,20 +3086,30 @@ static void sv2_proxy_free(proxy_instance_t *proxi)
 	 */
 	if (!proxi->subid)
 		sv2_jdc_pool_tip_clear(proxi->id);
+	mutex_lock(&sp->send_lock);
 	if (sp->noise)
 		sv2_noise_session_free(sp->noise);
-	for (i = 0; i < SV2_PROXY_JOBS; i++)
+	/* Their templates are released after unlocking, as that can wait on
+	 * the mining IPC */
+	for (i = 0; i < SV2_PROXY_JOBS; i++) {
+		tmpls[i] = sp->jobs[i].tmpl;
+		sp->jobs[i].tmpl = NULL;
 		sv2_proxy_job_clear(&sp->jobs[i]);
+	}
 	/* A staged custom job dies with the channel it was built for. */
+	tmpls[i] = sp->custom_stage.tmpl;
+	sp->custom_stage.tmpl = NULL;
 	sv2_proxy_job_clear(&sp->custom_stage);
 	HASH_ITER(hh, sp->pending, ps, tmp) {
 		HASH_DEL(sp->pending, ps);
 		dealloc(ps);
 	}
-	mutex_destroy(&sp->send_lock);
 	dealloc(sp->rx);
-	dealloc(sp);
-	proxi->sv2p = NULL;
+	memset((char *)sp + SV2_PROXY_STATE_OFS, 0, sizeof(*sp) - SV2_PROXY_STATE_OFS);
+	sp->layout_gen++;
+	mutex_unlock(&sp->send_lock);
+	for (i = 0; i <= SV2_PROXY_JOBS; i++)
+		sv2_jdc_template_put(tmpls[i]);
 }
 
 /* Encrypt and send one plaintext SV2 message on the connection. The outbound
@@ -2797,7 +3129,8 @@ static bool sv2_proxy_send(proxy_instance_t *proxi, connsock_t *cs, uint8_t msg_
 	if (!sv2_build_frame(ext, msg_type, pay, (uint32_t)paylen, &frame, &flen))
 		goto out;
 	mutex_lock(&sp->send_lock);
-	if (sv2_noise_encrypt_frame(sp->noise, frame, flen, &ct, &ctlen))
+	/* Rechecked under the lock a reset tears the session down under */
+	if (sp->noise && sv2_noise_encrypt_frame(sp->noise, frame, flen, &ct, &ctlen))
 		ret = write_socket(cs->fd, ct, ctlen) == (int)ctlen;
 	mutex_unlock(&sp->send_lock);
 out:
@@ -2812,11 +3145,16 @@ static bool sv2_rx_append(struct sv2_proxy *sp, const uint8_t *data, size_t n)
 	if (sp->rx_len + n > sp->rx_cap) {
 		size_t ncap = sp->rx_cap ? sp->rx_cap : 8192;
 
+		/* Mining frames are bounded far below the U24 payload ceiling,
+		 * so bound the reassembly the same way connector's are */
+		const size_t max = sv2_rx_max_for_payload(SV2_MAX_MINING_PAYLOAD);
+
+		if (sp->rx_len + n > max)
+			return false;
 		while (ncap < sp->rx_len + n)
 			ncap *= 2;
-		/* Bound a single connection's rx at 2× the U24 payload ceiling. */
-		if (ncap > (size_t)SV2_MAX_PAYLOAD * 2)
-			return false;
+		if (ncap > max)
+			ncap = max;
 		sp->rx = ckrealloc(sp->rx, ncap);
 		sp->rx_cap = ncap;
 	}
@@ -2838,6 +3176,11 @@ static int sv2_rx_next(struct sv2_proxy *sp, uint8_t **plain, size_t *plainlen)
 	if (rc == 0) {
 		memmove(sp->rx, sp->rx + consumed, sp->rx_len - consumed);
 		sp->rx_len -= consumed;
+		/* Release a buffer grown for one large frame once it drains */
+		if (!sp->rx_len && sp->rx_cap > 65536) {
+			dealloc(sp->rx);
+			sp->rx_cap = 0;
+		}
 		return 1;
 	}
 	if (rc == -2)
@@ -2885,8 +3228,8 @@ static bool sv2_proxy_handshake(proxy_instance_t *proxi, connsock_t *cs)
 		LOGNOTICE("SV2 proxy %d failed to send handshake act1", proxi->id);
 		return false;
 	}
-	if (wait_read_select(cs->fd, 15) < 1 ||
-	    read_length(cs->fd, act2, sizeof(act2)) != (int)sizeof(act2)) {
+	/* All of it within 15 seconds, however slowly it trickles in */
+	if (read_length_timeout(cs->fd, act2, sizeof(act2), 15) != (int)sizeof(act2)) {
 		LOGNOTICE("SV2 proxy %d failed to read handshake act2", proxi->id);
 		return false;
 	}
@@ -2907,9 +3250,9 @@ static bool sv2_proxy_handshake(proxy_instance_t *proxi, connsock_t *cs)
  */
 static bool sv2_proxy_wants_work_selection(const proxy_instance_t *proxi)
 {
-	if (proxi->subid || proxi->id < 0 || proxi->id >= ckpool.proxies)
+	if (proxi->subid)
 		return false;
-	return ckpool.proxyjds && ckpool.proxyjds[proxi->id];
+	return proxy_jds(proxi->id);
 }
 
 static bool sv2_proxy_setup(proxy_instance_t *proxi, connsock_t *cs)
@@ -2957,6 +3300,10 @@ static bool sv2_proxy_setup(proxy_instance_t *proxi, connsock_t *cs)
 		if (!sv2_decode_header(f, fl, &fr)) {
 			dealloc(f);
 			return false;
+		}
+		if (fr.extension_type & SV2_EXTENSION_MASK) {
+			dealloc(f);
+			continue;
 		}
 		pay = f + SV2_FRAME_HEADER_LEN;
 		if (fr.msg_type == SV2_MSG_SETUP_CONNECTION_SUCCESS) {
@@ -3041,6 +3388,10 @@ static bool sv2_proxy_open(proxy_instance_t *proxi, connsock_t *cs)
 			dealloc(f);
 			return false;
 		}
+		if (fr.extension_type & SV2_EXTENSION_MASK) {
+			dealloc(f);
+			continue;
+		}
 		pay = f + SV2_FRAME_HEADER_LEN;
 		if (fr.msg_type == SV2_MSG_OPEN_EXTENDED_MINING_CHANNEL_SUCCESS) {
 			struct sv2_open_extended_channel_success ok;
@@ -3073,7 +3424,6 @@ static bool sv2_proxy_open(proxy_instance_t *proxi, connsock_t *cs)
 			sp->extranonce_prefix_len = ok.extranonce_prefix_len;
 			memcpy(sp->extranonce_prefix, ok.extranonce_prefix,
 			       ok.extranonce_prefix_len);
-			sp->channel_open = true;
 			/*
 			 * Extranonce hole layout (total U) — miners hash exactly
 			 * this and the pool reconstructs it on SubmitSharesExtended:
@@ -3124,6 +3474,12 @@ static bool sv2_proxy_open(proxy_instance_t *proxi, connsock_t *cs)
 					pad = 0;
 				sp->pad_len = (uint16_t)pad;
 				sp->usable_extranonce = (uint16_t)(en1 + en2);
+				/* Open only once the whole layout is set, under the
+				 * lock custom jobs read it with */
+				mutex_lock(&sp->send_lock);
+				sp->layout_gen++;
+				sp->channel_open = true;
+				mutex_unlock(&sp->send_lock);
 
 				/* enonce1const stays empty; the pad is folded into
 				 * coinb1 (see NewExtendedMiningJob) so the stratifier
@@ -3154,6 +3510,7 @@ static bool sv2_proxy_open(proxy_instance_t *proxi, connsock_t *cs)
 			proxi->diff = diff_from_target(ok.target);
 			if (proxi->diff < 1)
 				proxi->diff = 1;
+			sp->target_diff = proxi->diff;
 			LOGNOTICE("SV2 proxy %d channel %u diff=%.1f",
 				  proxi->id, sp->channel_id, proxi->diff);
 			return true;
@@ -3178,9 +3535,14 @@ static bool sv2_proxy_open(proxy_instance_t *proxi, connsock_t *cs)
  * OpenExtendedMiningChannel. cs->sem held by caller (proxy_alive). */
 static bool sv2_proxy_connect(proxy_instance_t *proxi, connsock_t *cs)
 {
-	sv2_proxy_free(proxi);
-	proxi->sv2p = ckzalloc(sizeof(struct sv2_proxy));
-	mutex_init(&proxi->sv2p->send_lock);
+	if (proxi->sv2p)
+		sv2_proxy_reset(proxi);
+	else {
+		struct sv2_proxy *sp = ckzalloc(sizeof(struct sv2_proxy));
+
+		mutex_init(&sp->send_lock);
+		proxi->sv2p = sp;
+	}
 	if (!sv2_proxy_handshake(proxi, cs))
 		goto fail;
 	if (!sv2_proxy_setup(proxi, cs))
@@ -3189,7 +3551,7 @@ static bool sv2_proxy_connect(proxy_instance_t *proxi, connsock_t *cs)
 		goto fail;
 	return true;
 fail:
-	sv2_proxy_free(proxi);
+	sv2_proxy_reset(proxi);
 	return false;
 }
 
@@ -3243,10 +3605,13 @@ bool sv2_proxy_set_custom_job(const struct sv2_jdc_custom_job *cj)
 	gdata_t *gdata = ckpool.gdata;
 	struct sv2_set_custom_mining_job req;
 	struct sv2_jdc_template *t;
-	struct sv2_proxy_job stage;
+	struct sv2_proxy_job stage, replaced;
 	proxy_instance_t *proxi;
 	struct sv2_proxy *sp;
-	uint16_t eplen, hole;
+	uint16_t eplen, hole, ext_size, pad_len;
+	uint8_t eprefix[SV2_MAX_B0_32];
+	uint32_t channel_id;
+	uint64_t layout_gen;
 	size_t need, plen = 0;
 	uint32_t request_id;
 	uint8_t *buf = NULL;
@@ -3261,8 +3626,22 @@ bool sv2_proxy_set_custom_job(const struct sv2_jdc_custom_job *cj)
 	if (!proxi || !proxi->sv2)
 		return false;
 	sp = proxi->sv2p;
-	if (!sp || !sp->channel_open)
+	if (!sp)
 		return false;
+	/* One consistent view of the channel's layout, as it can change
+	 * underneath us, and sizes and fills below must agree */
+	mutex_lock(&sp->send_lock);
+	if (!sp->channel_open || sp->extranonce_prefix_len > sizeof(eprefix)) {
+		mutex_unlock(&sp->send_lock);
+		return false;
+	}
+	channel_id = sp->channel_id;
+	eplen = sp->extranonce_prefix_len;
+	memcpy(eprefix, sp->extranonce_prefix, eplen);
+	ext_size = sp->extranonce_size;
+	pad_len = sp->pad_len;
+	layout_gen = sp->layout_gen;
+	mutex_unlock(&sp->send_lock);
 	/*
 	 * Phase 2 v1 binds job declaration to the parent entry's channel,
 	 * and this is that channel — but its extranonce layout can have changed
@@ -3270,8 +3649,7 @@ bool sv2_proxy_set_custom_job(const struct sv2_jdc_custom_job *cj)
 	 * accepted then no longer fits. Refuse rather than mine work whose coinbase
 	 * the pool reconstructs differently.
 	 */
-	eplen = sp->extranonce_prefix_len;
-	hole = eplen + sp->extranonce_size;
+	hole = eplen + ext_size;
 	if (cj->hole_len != hole) {
 		LOGWARNING("SV2 proxy %d custom job extranonce hole %u no longer matches "
 			   "the channel's %u — not sending", proxi->id, cj->hole_len, hole);
@@ -3291,7 +3669,7 @@ bool sv2_proxy_set_custom_job(const struct sv2_jdc_custom_job *cj)
 		return false;
 
 	memset(&req, 0, sizeof(req));
-	req.channel_id = sp->channel_id;
+	req.channel_id = channel_id;
 	req.mining_job_token_len = cj->token_len;
 	memcpy(req.mining_job_token, cj->token, cj->token_len);
 	req.version = t->version;
@@ -3322,13 +3700,14 @@ bool sv2_proxy_set_custom_job(const struct sv2_jdc_custom_job *cj)
 	stage.merkle_count = (uint8_t)t->merkles;
 	for (i = 0; i < t->merkles; i++)
 		memcpy(stage.merkle_path[i], t->merkle_path[i], 32);
-	stage.cb_tx_prefix_len = cj->lcb_prefix_len;
-	stage.coinb1len = cj->lcb_prefix_len + eplen + sp->pad_len;
+	stage.en_prefix_len = eplen;
+	memcpy(stage.en_prefix, eprefix, eplen);
+	stage.coinb1len = cj->lcb_prefix_len + eplen + pad_len;
 	stage.coinb1 = ckalloc(stage.coinb1len);
 	memcpy(stage.coinb1, cj->lcb_prefix, cj->lcb_prefix_len);
-	memcpy(stage.coinb1 + cj->lcb_prefix_len, sp->extranonce_prefix, eplen);
-	if (sp->pad_len)
-		memset(stage.coinb1 + cj->lcb_prefix_len + eplen, 0, sp->pad_len);
+	memcpy(stage.coinb1 + cj->lcb_prefix_len, eprefix, eplen);
+	if (pad_len)
+		memset(stage.coinb1 + cj->lcb_prefix_len + eplen, 0, pad_len);
 	stage.coinb2len = cj->lcb_suffix_len;
 	stage.coinb2 = ckalloc(stage.coinb2len ? stage.coinb2len : 1);
 	memcpy(stage.coinb2, cj->lcb_suffix, cj->lcb_suffix_len);
@@ -3343,17 +3722,28 @@ bool sv2_proxy_set_custom_job(const struct sv2_jdc_custom_job *cj)
 	stage.tmpl = sv2_jdc_template_ref(t);
 
 	mutex_lock(&sp->send_lock);
+	/* Built on a layout that has since changed, so the pool would
+	 * reconstruct its coinbase differently */
+	if (unlikely(!sp->channel_open || sp->layout_gen != layout_gen)) {
+		mutex_unlock(&sp->send_lock);
+		LOGNOTICE("SV2 proxy %d channel layout changed building a custom job, not sending",
+			  proxi->id);
+		goto out;
+	}
 	if (sp->custom_pending) {
 		LOGNOTICE("SV2 proxy %d replacing a custom job req=%u unanswered for %ds",
 			  proxi->id, sp->custom_request_id,
 			  (int)(now - sp->custom_sent));
 	}
-	sv2_proxy_job_clear(&sp->custom_stage);
+	/* Cleared after unlocking, as releasing its template can wait on
+	 * the mining IPC */
+	replaced = sp->custom_stage;
 	sp->custom_stage = stage;
 	sp->custom_pending = true;
 	sp->custom_request_id = request_id = ++sp->next_request_id;
 	sp->custom_sent = now;
 	mutex_unlock(&sp->send_lock);
+	sv2_proxy_job_clear(&replaced);
 	memset(&stage, 0, sizeof(stage));	/* the stage owns it now */
 
 	req.request_id = request_id;
@@ -3388,13 +3778,36 @@ out:
 
 static struct sv2_proxy_job *sv2_proxy_job_slot(struct sv2_proxy *sp, uint32_t job_id)
 {
-	struct sv2_proxy_job *job = &sp->jobs[sp->job_head];
+	struct sv2_proxy_job *job = NULL;
+	int i;
 
-	sp->job_head = (sp->job_head + 1) % SV2_PROXY_JOBS;
+	/* IDs may be reused after invalidation. Never leave an older same-ID
+	 * slot ahead of the replacement in lookup order. */
+	for (i = 0; i < SV2_PROXY_JOBS; i++) {
+		if (sp->jobs[i].valid && sp->jobs[i].job_id == job_id) {
+			job = &sp->jobs[i];
+			break;
+		}
+	}
+	if (!job) {
+		job = &sp->jobs[sp->job_head];
+		sp->job_head = (sp->job_head + 1) % SV2_PROXY_JOBS;
+	}
 	sv2_proxy_job_clear(job);
 	job->job_id = job_id;
 	job->valid = true;
 	return job;
+}
+
+/* SetNewPrevHash invalidates every other queued job, even on the same tip. */
+static void sv2_proxy_invalidate_jobs(struct sv2_proxy *sp, struct sv2_proxy_job *keep)
+{
+	int i;
+
+	for (i = 0; i < SV2_PROXY_JOBS; i++) {
+		if (&sp->jobs[i] != keep)
+			sv2_proxy_job_clear(&sp->jobs[i]);
+	}
 }
 
 static struct sv2_proxy_job *sv2_proxy_find_job(struct sv2_proxy *sp, uint32_t job_id)
@@ -3446,6 +3859,17 @@ static void sv2_proxy_work_src(proxy_instance_t *proxi, enum sv2_work_src src,
 	}
 }
 
+/* Freeze the target when future work becomes active. Re-emitting an active
+ * job (for example after SetExtranoncePrefix) must not retarget it. */
+static void sv2_proxy_activate_job(struct sv2_proxy *sp, struct sv2_proxy_job *job)
+{
+	if (!job->future)
+		return;
+	job->diff = sp->target_diff;
+	job->min_ntime = sp->snph_min_ntime;
+	job->future = false;
+}
+
 /* Translate a stored SV2 job + current prevhash context into an SV1-shaped
  * notify_instance and hand it to the stratifier via send_notify. clean=true on
  * a real tip change (SetNewPrevHash), false for a same-tip immediate job. */
@@ -3483,6 +3907,9 @@ static void sv2_proxy_send_job(proxy_instance_t *proxi, struct sv2_proxy_job *jo
 	ni->jobid = yyjson_mut_doc_new(&ckyyalc);
 	yyjson_mut_doc_set_root(ni->jobid, yyjson_mut_uint(ni->jobid, job->job_id));
 
+	sv2_proxy_activate_job(sp, job);
+	ni->sv2_diff = job->diff;
+	proxi->diff = job->diff;
 	ni->coinb1len = job->coinb1len;
 	ni->coinbase1 = ckalloc(job->coinb1len * 2 + 1);
 	__bin2hex(ni->coinbase1, job->coinb1, job->coinb1len);
@@ -3522,15 +3949,12 @@ static void sv2_proxy_send_job(proxy_instance_t *proxi, struct sv2_proxy_job *jo
 		ni->sv2_dcb_suffix_len = job->dcb_suffix_len;
 		ni->sv2_dcb_suffix = ckalloc(job->dcb_suffix_len);
 		memcpy(ni->sv2_dcb_suffix, job->dcb_suffix, job->dcb_suffix_len);
-		ni->sv2_en_prefix_len = sp->extranonce_prefix_len;
-		memcpy(ni->sv2_en_prefix, sp->extranonce_prefix,
-		       sp->extranonce_prefix_len);
+		ni->sv2_en_prefix_len = job->en_prefix_len;
+		memcpy(ni->sv2_en_prefix, job->en_prefix, job->en_prefix_len);
+		ni->sv2_pad_len = sp->pad_len;
 	}
 
-	mutex_lock(&gdata->notify_lock);
-	ni->id64 = gdata->proxy_notify_id++;
-	HASH_ADD_I64(gdata->notify_instances, id64, ni);
-	mutex_unlock(&gdata->notify_lock);
+	add_notify(gdata, proxi, ni);
 
 	job->notify_id = ni->id64;
 	/* One flush per tip, tracked here so every path that emits work shares the
@@ -3555,23 +3979,27 @@ static void sv2_proxy_send_job(proxy_instance_t *proxi, struct sv2_proxy_job *jo
  * and aged out ten minutes later, so it is safe to read here on the share thread
  * — unlike the job ring, which the receive thread rotates.
  */
-static void sv2_proxy_custom_solve(proxy_instance_t *proxi, int64_t notify_id,
-				   const uint8_t *full_en, uint8_t full_len,
-				   const uint8_t *en2, int en2len, uint32_t version,
-				   uint32_t ntime, uint32_t nonce)
+static void sv2_proxy_custom_solve(int proxyid, int64_t notify_id, const char *nonce2,
+				   uint32_t version_mask, uint32_t ntime, uint32_t nonce)
 {
-	uint8_t coinbase[1024], merkle[64], root[32], header[80], hash[32];
-	uint8_t prevbin[32], flip[32];
+	uint8_t *coinbase = NULL, merkle[64], root[32], header[80], hash[32];
+	uint8_t prevbin[32], flip[32], en2[32], full_en[SV2_MAX_B0_32];
+	uint32_t nbits = 0, version = 0;
 	struct sv2_jdc_solution sol;
 	gdata_t *gdata = ckpool.gdata;
 	double sdiff = 0, netdiff = 0;
+	size_t cblen, dcblen, full_len;
 	notify_instance_t *ni;
-	size_t cblen, dcblen;
 	uint8_t *dcb = NULL;
-	uint32_t nbits = 0;
+	int c1, c2, i, en2len;
 	char hex[68];
 	uint32_t le;
-	int c1, c2, i;
+
+	/* Stratifier packs en1var‖en2 as "nonce2" */
+	en2len = strlen(nonce2) / 2;
+	if (en2len < 1 || en2len > (int)sizeof(en2) || !validhex(nonce2))
+		return;
+	hex2bin(en2, nonce2, en2len);
 
 	memset(&sol, 0, sizeof(sol));
 	mutex_lock(&gdata->notify_lock);
@@ -3581,19 +4009,33 @@ static void sv2_proxy_custom_solve(proxy_instance_t *proxi, int64_t notify_id,
 	c1 = ni->coinb1len;
 	c2 = strlen(ni->coinbase2) / 2;
 	cblen = (size_t)c1 + en2len + c2;
-	if (cblen > sizeof(coinbase) || c1 < 1 || en2len < 1) {
+	/* The whole coinbase hole as the pool and our own node see it: the
+	 * prefix this job was built with, its zero pad, then what was mined.
+	 * The coinbase is as large as the payouts the token allows make it, so
+	 * not on the stack, and well short of what would lose the block. */
+	full_len = (size_t)ni->sv2_en_prefix_len + ni->sv2_pad_len + en2len;
+	if (cblen > 65536 || c1 < 1 || full_len > sizeof(full_en)) {
 		LOGWARNING("SV2 proxy %d custom coinbase %zu bytes unrebuildable",
-			   proxi->id, cblen);
+			   proxyid, cblen);
 		goto unlock;
 	}
+	memcpy(full_en, ni->sv2_en_prefix, ni->sv2_en_prefix_len);
+	memset(full_en + ni->sv2_en_prefix_len, 0, ni->sv2_pad_len);
+	memcpy(full_en + ni->sv2_en_prefix_len + ni->sv2_pad_len, en2, en2len);
+	/* Full nVersion = job base version with the miner's BIP320 bits OR'd
+	 * in, matching how the stratifier built the header it validated. */
+	sscanf(ni->bbversion, "%x", &version);
+	version |= version_mask;
 	/* coinb1 already carries the channel prefix and pad, so the miner's
 	 * enonce1var ‖ enonce2 completes the hole. */
+	coinbase = ckalloc(cblen);
 	hex2bin(coinbase, ni->coinbase1, c1);
 	memcpy(coinbase + c1, en2, en2len);
 	hex2bin(coinbase + c1 + en2len, ni->coinbase2, c2);
 
 	/* Coinbase txid, then fold the branch: natural SHA256d order throughout. */
 	gen_hash(coinbase, root, (int)cblen);
+	dealloc(coinbase);
 	memcpy(merkle, root, 32);
 	for (i = 0; i < ni->merkles; i++) {
 		hex2bin(merkle + 32, &ni->merklehash[i][0], 32);
@@ -3645,7 +4087,7 @@ static void sv2_proxy_custom_solve(proxy_instance_t *proxi, int64_t notify_id,
 	sol.coinbase = dcb;
 	sol.coinbase_len = dcblen;
 	sol.extranonce = full_en;
-	sol.extranonce_len = full_len;
+	sol.extranonce_len = (uint8_t)full_len;
 	memcpy(sol.prev_hash, header + 4, 32);
 	sol.version = version;
 	sol.ntime = ntime;
@@ -3660,7 +4102,7 @@ unlock:
 	flip_32(flip, hash);
 	__bin2hex(hex, flip, 32);
 	LOGWARNING("SV2 proxy %d custom block solve! diff %.1f of %.1f hash %s",
-		   proxi->id, sdiff, netdiff, hex);
+		   proxyid, sdiff, netdiff, hex);
 	sv2_jdc_solved(&sol);
 	sv2_jdc_template_put(sol.t);
 	dealloc(dcb);
@@ -3676,13 +4118,10 @@ static void sv2_proxy_submit_share(proxy_instance_t *proxi, yyjson_mut_val *val,
 	gdata_t *gdata = ckpool.gdata;
 	notify_instance_t *ni;
 	struct sv2_submit_shares_extended sub;
-	struct sv2_pending_share *ps;
 	const char *nonce2, *ntime_s, *nonce_s;
 	uint32_t version_mask = 0, base_version = 0, upstream_job = 0, seq;
-	uint8_t full_en[SV2_MAX_B0_32];
 	uint8_t nonce2bin[32];
-	uint8_t full_len = 0, ep[SV2_MAX_B0_32], eplen = 0;
-	bool custom = false;
+	double job_diff = 0;
 	int64_t jobid = 0;
 	uint8_t pbuf[128];
 	size_t plen = 0;
@@ -3707,9 +4146,7 @@ static void sv2_proxy_submit_share(proxy_instance_t *proxi, yyjson_mut_val *val,
 	if (ni) {
 		upstream_job = (uint32_t)yyjson_mut_get_uint(yyjson_mut_doc_get_root(ni->jobid));
 		sscanf(ni->bbversion, "%x", &base_version);
-		custom = ni->sv2_custom;
-		eplen = ni->sv2_en_prefix_len;
-		memcpy(ep, ni->sv2_en_prefix, eplen);
+		job_diff = ni->sv2_diff;
 	}
 	mutex_unlock(&gdata->notify_lock);
 	if (!ni) {
@@ -3740,17 +4177,6 @@ static void sv2_proxy_submit_share(proxy_instance_t *proxi, yyjson_mut_val *val,
 		hex2bin(nonce2bin, nonce2, en_len);
 		memcpy(sub.extranonce + padlen, nonce2bin, en_len);
 		sub.extranonce_len = (uint8_t)total;
-		/*
-		 * The whole coinbase hole as the pool and our own node see it:
-		 * the prefix this job was built with, then what was submitted.
-		 * Only the solve path needs it, but it is only assembled here.
-		 */
-		if (custom && (size_t)eplen + total <= sizeof(full_en)) {
-			memcpy(full_en, ep, eplen);
-			memcpy(full_en + eplen, sub.extranonce, total);
-			full_len = (uint8_t)(eplen + total);
-		} else
-			custom = false;
 	}
 	sub.base.channel_id = sp->channel_id;
 	mutex_lock(&sp->send_lock);
@@ -3765,28 +4191,114 @@ static void sv2_proxy_submit_share(proxy_instance_t *proxi, yyjson_mut_val *val,
 
 	if (!sv2_encode_submit_shares_extended(pbuf, sizeof(pbuf), &plen, &sub))
 		return;
+	/* Publish before sending: the receive thread can acknowledge immediately. */
+	mutex_lock(&sp->send_lock);
+	if (!sv2_proxy_track_share(sp, seq, job_diff, client_id, time(NULL))) {
+		mutex_unlock(&sp->send_lock);
+		LOGWARNING("SV2 proxy %d share response limit reached, reconnecting", proxi->id);
+		shutdown(proxi->cs.fd, SHUT_RDWR);
+		return;
+	}
+	mutex_unlock(&sp->send_lock);
 	if (!sv2_proxy_send(proxi, &proxi->cs, SV2_MSG_SUBMIT_SHARES_EXTENDED, true,
 			    pbuf, plen)) {
+		double ignored;
+
+		mutex_lock(&sp->send_lock);
+		sv2_proxy_reject_share(sp, seq, &ignored, time(NULL));
+		mutex_unlock(&sp->send_lock);
+		shutdown(proxi->cs.fd, SHUT_RDWR);
 		LOGNOTICE("SV2 proxy %d failed to send share seq %u", proxi->id, seq);
 		return;
 	}
-	/* Track for accounting when the batched Success / Error arrives. */
-	ps = ckzalloc(sizeof(*ps));
-	ps->seq = seq;
-	ps->diff = proxi->diff;
-	ps->client_id = client_id;
-	mutex_lock(&sp->send_lock);
-	HASH_ADD(hh, sp->pending, seq, sizeof(uint32_t), ps);
-	mutex_unlock(&sp->send_lock);
 	LOGINFO("SV2 proxy %d submitted share seq %u job %u ver %08x", proxi->id,
 		seq, upstream_job, sub.base.version);
+}
 
-	/* Upstream has its copy; now see whether it was a block. */
-	if (custom) {
-		sv2_proxy_custom_solve(proxi, jobid, full_en, full_len, nonce2bin,
-				       en_len, sub.base.version, sub.base.ntime,
-				       sub.base.nonce);
+/* A share on a custom (job declaration) job may be a block, which we submit
+ * through our own node and the JDS regardless of the state of the upstream
+ * connection, so this must be reached even when the share could not be sent
+ * upstream. */
+static void sv2_proxy_share_solve(int proxyid, yyjson_mut_val *val)
+{
+	const char *nonce2, *ntime_s, *nonce_s;
+	uint32_t version_mask = 0;
+	int64_t jobid = 0;
+
+	if (!yyjson_mut_obj_get_int64(&jobid, val, "jobid"))
+		return;
+	nonce2 = yyjson_mut_get_str(yyjson_mut_obj_get(val, "nonce2"));
+	ntime_s = yyjson_mut_get_str(yyjson_mut_obj_get(val, "ntime"));
+	nonce_s = yyjson_mut_get_str(yyjson_mut_obj_get(val, "nonce"));
+	yyjson_mut_obj_get_uint32(&version_mask, val, "version_mask");
+	if (!nonce2 || !ntime_s || !nonce_s)
+		return;
+	sv2_proxy_custom_solve(proxyid, jobid, nonce2, version_mask,
+			       strtoul(ntime_s, NULL, 16), strtoul(nonce_s, NULL, 16));
+}
+
+/* Store an upstream extended job against the channel's current prefix. */
+static struct sv2_proxy_job *sv2_proxy_store_job(struct sv2_proxy *sp,
+						 const struct sv2_new_extended_mining_job *j)
+{
+	struct sv2_proxy_job *job = sv2_proxy_job_slot(sp, j->job_id);
+	int i;
+
+	job->diff = sp->target_diff;
+	job->future = !j->min_ntime_present;
+	job->min_ntime = j->min_ntime;
+	job->version = j->version;
+	job->merkle_count = j->merkle_count;
+	for (i = 0; i < j->merkle_count; i++)
+		memcpy(job->merkle_path[i], j->merkle_path[i], 32);
+	/* coinb1 = coinbase_tx_prefix ‖ extranonce_prefix ‖ pad zeros.
+	 * The pad fills the channel extranonce hole up to extranonce_size
+	 * so miners hash the exact U-byte layout the pool reconstructs. */
+	job->en_prefix_len = sp->extranonce_prefix_len;
+	memcpy(job->en_prefix, sp->extranonce_prefix, sp->extranonce_prefix_len);
+	job->coinb1len = j->coinbase_tx_prefix_len + sp->extranonce_prefix_len +
+			 sp->pad_len;
+	job->coinb1 = ckalloc(job->coinb1len ? job->coinb1len : 1);
+	memcpy(job->coinb1, j->coinbase_tx_prefix, j->coinbase_tx_prefix_len);
+	memcpy(job->coinb1 + j->coinbase_tx_prefix_len, sp->extranonce_prefix,
+	       sp->extranonce_prefix_len);
+	if (sp->pad_len)
+		memset(job->coinb1 + j->coinbase_tx_prefix_len +
+		       sp->extranonce_prefix_len, 0, sp->pad_len);
+	job->coinb2len = j->coinbase_tx_suffix_len;
+	job->coinb2 = ckalloc(job->coinb2len ? job->coinb2len : 1);
+	memcpy(job->coinb2, j->coinbase_tx_suffix, j->coinbase_tx_suffix_len);
+	return job;
+}
+
+/*
+ * Spec 5.3.10: a new prefix applies to jobs sent after it. Jobs already stored
+ * keep the prefix they were built with, which is what the pool reconstructs
+ * them with, so they stay minable and nothing downstream needs flushing.
+ * Returns true if an in-flight SetCustomMiningJob had to be dropped.
+ */
+static bool sv2_proxy_new_prefix(struct sv2_proxy *sp,
+				 const struct sv2_set_extranonce_prefix *e)
+{
+	struct sv2_proxy_job dropped = {};
+	bool had_pending = false;
+
+	/* A SetCustomMiningJob still in flight was built on the old prefix but
+	 * the pool will apply the new one to it, so its Success would install
+	 * work whose coinbase the pool reconstructs differently. */
+	mutex_lock(&sp->send_lock);
+	memcpy(sp->extranonce_prefix, e->extranonce_prefix, e->extranonce_prefix_len);
+	sp->extranonce_prefix_len = e->extranonce_prefix_len;
+	sp->layout_gen++;
+	if (sp->custom_pending) {
+		sp->custom_pending = false;
+		dropped = sp->custom_stage;
+		memset(&sp->custom_stage, 0, sizeof(sp->custom_stage));
+		had_pending = true;
 	}
+	mutex_unlock(&sp->send_lock);
+	sv2_proxy_job_clear(&dropped);
+	return had_pending;
 }
 
 /* Dispatch one decrypted server→client frame, translating the SV2 mining flow
@@ -3810,7 +4322,6 @@ static void sv2_proxy_handle_frame(proxy_instance_t *proxi, const uint8_t *frame
 	case SV2_MSG_NEW_EXTENDED_MINING_JOB: {
 		struct sv2_new_extended_mining_job j;
 		struct sv2_proxy_job *job;
-		int i;
 
 		if (!sv2_decode_new_extended_mining_job(pay, pl, &j))
 			break;
@@ -3825,29 +4336,7 @@ static void sv2_proxy_handle_frame(proxy_instance_t *proxi, const uint8_t *frame
 			sv2_new_extended_mining_job_free(&j);
 			break;
 		}
-		job = sv2_proxy_job_slot(sp, j.job_id);
-		job->future = !j.min_ntime_present;
-		job->min_ntime = j.min_ntime;
-		job->version = j.version;
-		job->merkle_count = j.merkle_count;
-		for (i = 0; i < j.merkle_count; i++)
-			memcpy(job->merkle_path[i], j.merkle_path[i], 32);
-		/* coinb1 = coinbase_tx_prefix ‖ extranonce_prefix ‖ pad zeros.
-		 * The pad fills the channel extranonce hole up to extranonce_size
-		 * so miners hash the exact U-byte layout the pool reconstructs. */
-		job->cb_tx_prefix_len = j.coinbase_tx_prefix_len;
-		job->coinb1len = j.coinbase_tx_prefix_len + sp->extranonce_prefix_len +
-				 sp->pad_len;
-		job->coinb1 = ckalloc(job->coinb1len ? job->coinb1len : 1);
-		memcpy(job->coinb1, j.coinbase_tx_prefix, j.coinbase_tx_prefix_len);
-		memcpy(job->coinb1 + j.coinbase_tx_prefix_len, sp->extranonce_prefix,
-		       sp->extranonce_prefix_len);
-		if (sp->pad_len)
-			memset(job->coinb1 + j.coinbase_tx_prefix_len +
-			       sp->extranonce_prefix_len, 0, sp->pad_len);
-		job->coinb2len = j.coinbase_tx_suffix_len;
-		job->coinb2 = ckalloc(job->coinb2len ? job->coinb2len : 1);
-		memcpy(job->coinb2, j.coinbase_tx_suffix, j.coinbase_tx_suffix_len);
+		job = sv2_proxy_store_job(sp, &j);
 		sv2_new_extended_mining_job_free(&j);
 		LOGINFO("SV2 proxy %d stored job %u future=%d merkles=%u",
 			proxi->id, job->job_id, job->future, job->merkle_count);
@@ -3875,15 +4364,14 @@ static void sv2_proxy_handle_frame(proxy_instance_t *proxi, const uint8_t *frame
 		struct sv2_proxy_job *job;
 		const char *implausible = NULL;
 		enum sv2_tip_rel rel;
-		bool custom_tip;
 
 		if (!sv2_decode_set_new_prev_hash(pay, pl, &p))
 			break;
 		/* Spec: unknown job_id is a protocol error — fail closed without
 		 * mutating tip (avoids silent non-clean work on a new tip). */
 		job = sv2_proxy_find_job(sp, p.job_id);
-		if (!job) {
-			LOGWARNING("SV2 proxy %d SetNewPrevHash job %u not found — reconnecting",
+		if (!job || !job->future) {
+			LOGWARNING("SV2 proxy %d SetNewPrevHash job %u is not a queued future job — reconnecting",
 				   proxi->id, p.job_id);
 			sp->want_reconnect = true;
 			break;
@@ -3892,14 +4380,11 @@ static void sv2_proxy_handle_frame(proxy_instance_t *proxi, const uint8_t *frame
 		sp->nbits = p.nbits;
 		sp->snph_min_ntime = p.min_ntime;
 		sp->have_prevhash = true;
-		/*
-		 * ckpool's JDS drops a channel's custom jobs as soon as its own tip
-		 * moves (channel_clear_custom_locked), so custom work only outlives
-		 * a SetNewPrevHash that repeats the tip it was declared on.
-		 */
-		custom_tip = sp->have_custom_prev &&
-			     !memcmp(sp->custom_prev, p.prev_hash, 32);
-		sp->have_custom_prev = custom_tip;
+		sv2_proxy_invalidate_jobs(sp, job);
+		if (sp->have_custom_prev) {
+			sp->have_custom_prev = false;
+			sv2_jdc_custom_dropped("SetNewPrevHash invalidated custom work");
+		}
 		/*
 		 * Where the pool's tip sits relative to our own chain is what the
 		 * whole arbiter turns on, and only the JD client knows: it owns the
@@ -3912,16 +4397,6 @@ static void sv2_proxy_handle_frame(proxy_instance_t *proxi, const uint8_t *frame
 					 &implausible);
 		LOGNOTICE("SV2 proxy %d new prevhash for job %u nbits=0x%08x (%s)",
 			  proxi->id, p.job_id, p.nbits, sv2_tip_rel_str(rel));
-		if (custom_tip) {
-			/*
-			 * The pool has repeated the tip our custom work is on. It is
-			 * not a work change, and handing miners pool work for it
-			 * would cost them the declared job for nothing.
-			 */
-			LOGINFO("SV2 proxy %d not notifying pool job %u: custom work is "
-				"live on this tip", proxi->id, p.job_id);
-			break;
-		}
 		switch (rel) {
 			case SV2_TIP_AHEAD:
 				/*
@@ -3961,9 +4436,8 @@ static void sv2_proxy_handle_frame(proxy_instance_t *proxi, const uint8_t *frame
 						   "no local template to declare");
 				break;
 		}
-		/* Activate the referenced job, flushing only a tip miners are not
-		 * already working on. */
-		sv2_proxy_send_job(proxi, job, sv2_proxy_want_clean(sp, p.prev_hash));
+		/* All previous jobs are invalid, including same-tip work. */
+		sv2_proxy_send_job(proxi, job, true);
 		break;
 	}
 	case SV2_MSG_SET_CUSTOM_MINING_JOB_SUCCESS: {
@@ -3999,6 +4473,7 @@ static void sv2_proxy_handle_frame(proxy_instance_t *proxi, const uint8_t *frame
 		/* Custom and pool job ids come from one server-side counter, so
 		 * they share the ring without colliding. */
 		job = sv2_proxy_job_slot(sp, ok.job_id);
+		stage.diff = sp->target_diff;
 		stage.job_id = ok.job_id;
 		stage.valid = true;
 		*job = stage;
@@ -4045,144 +4520,56 @@ static void sv2_proxy_handle_frame(proxy_instance_t *proxi, const uint8_t *frame
 		diff = diff_from_target(t.maximum_target);
 		if (diff < 1)
 			diff = 1;
-		proxi->diff = diff;
+		sp->target_diff = diff;
 		LOGNOTICE("SV2 proxy %d SetTarget diff %.1f", proxi->id, diff);
-		send_diff(proxi);
 		break;
 	}
 	case SV2_MSG_SET_EXTRANONCE_PREFIX: {
 		struct sv2_set_extranonce_prefix e;
-		struct sv2_proxy_job dropped = {};
-		bool had_custom = false;
-		int ji;
 
 		if (!sv2_decode_set_extranonce_prefix(pay, pl, &e))
 			break;
-		memcpy(sp->extranonce_prefix, e.extranonce_prefix,
-		       e.extranonce_prefix_len);
-		sp->extranonce_prefix_len = e.extranonce_prefix_len;
-		LOGNOTICE("SV2 proxy %d SetExtranoncePrefix len=%u — rebuild + clean notify",
+		LOGNOTICE("SV2 proxy %d SetExtranoncePrefix len=%u for subsequent jobs",
 			  proxi->id, e.extranonce_prefix_len);
-		/* All stored jobs embed the old prefix in coinb1; rebuild. */
-		for (ji = 0; ji < SV2_PROXY_JOBS; ji++) {
-			struct sv2_proxy_job *job = &sp->jobs[ji];
-			uint8_t *ncoinb1;
-			int nlen;
-
-			/*
-			 * A custom job cannot be rebuilt this way: its coinbase hole
-			 * is what the JDS accepted and what both the pool's block
-			 * rebuild and our PushSolution assume, so a new prefix — even
-			 * one of the same length — makes it unmineable. Drop it and
-			 * have the template declared again for the new layout.
-			 */
-			if (job->custom) {
-				if (job->valid)
-					had_custom = true;
-				sv2_proxy_job_clear(job);
-				continue;
-			}
-			if (!job->valid || !job->coinb1 || job->cb_tx_prefix_len < 0 ||
-			    job->cb_tx_prefix_len > job->coinb1len)
-				continue;
-			nlen = job->cb_tx_prefix_len + sp->extranonce_prefix_len +
-			       sp->pad_len;
-			ncoinb1 = ckalloc(nlen ? nlen : 1);
-			memcpy(ncoinb1, job->coinb1, job->cb_tx_prefix_len);
-			memcpy(ncoinb1 + job->cb_tx_prefix_len, sp->extranonce_prefix,
-			       sp->extranonce_prefix_len);
-			if (sp->pad_len)
-				memset(ncoinb1 + job->cb_tx_prefix_len +
-				       sp->extranonce_prefix_len, 0, sp->pad_len);
-			dealloc(job->coinb1);
-			job->coinb1 = ncoinb1;
-			job->coinb1len = nlen;
-		}
-		/* Flush newest minable job so downstream adopts the prefix. */
-		if (sp->have_prevhash) {
-			for (ji = 0; ji < SV2_PROXY_JOBS; ji++) {
-				int idx = (sp->job_head - 1 - ji + SV2_PROXY_JOBS) %
-					  SV2_PROXY_JOBS;
-				struct sv2_proxy_job *job = &sp->jobs[idx];
-
-				if (job->valid && !job->future && job->coinb1) {
-					sv2_proxy_send_job(proxi, job, true);
-					break;
-				}
-			}
-		}
-		/* A SetCustomMiningJob still in flight was built on the old hole, so
-		 * its Success would install work nobody can mine. */
-		mutex_lock(&sp->send_lock);
-		if (sp->custom_pending) {
-			sp->custom_pending = false;
-			dropped = sp->custom_stage;
-			memset(&sp->custom_stage, 0, sizeof(sp->custom_stage));
-			had_custom = true;
-		}
-		mutex_unlock(&sp->send_lock);
-		sv2_proxy_job_clear(&dropped);
-		if (had_custom) {
-			sp->have_custom_prev = false;
-			sv2_proxy_work_src(proxi, SV2_WS_POOL,
-					   "custom work dropped for a new extranonce prefix");
+		if (sv2_proxy_new_prefix(sp, &e))
 			sv2_jdc_custom_dropped("SetExtranoncePrefix");
-		}
 		break;
 	}
 	case SV2_MSG_SUBMIT_SHARES_SUCCESS: {
 		struct sv2_submit_shares_success ok;
-		struct sv2_pending_share *ps, *tmp;
-		double *credit = NULL;
-		int credited = 0, i;
+		bool valid;
 
 		if (!sv2_decode_submit_shares_success(pay, pl, &ok))
 			break;
-		/* Unlink every pending share up to last_sequence_number (batched
-		 * ack; signed diff handles sequence wraparound), then account for
-		 * them *after* dropping send_lock: account_shares takes proxy_lock
-		 * and proxystats takes proxy_lock before send_lock, so crediting
-		 * under send_lock would invert the lock order and deadlock. */
 		mutex_lock(&sp->send_lock);
-		HASH_ITER(hh, sp->pending, ps, tmp) {
-			if ((int32_t)(ok.last_sequence_number - ps->seq) >= 0) {
-				credit = ckrealloc(credit, (credited + 1) * sizeof(double));
-				credit[credited++] = ps->diff;
-				HASH_DEL(sp->pending, ps);
-				dealloc(ps);
-			}
-		}
+		valid = sv2_proxy_accept_batch(sp, &ok, time(NULL));
 		mutex_unlock(&sp->send_lock);
-		for (i = 0; i < credited; i++)
-			account_shares(proxi, credit[i], true);
-		dealloc(credit);
-		LOGINFO("SV2 proxy %d SubmitShares.Success last_seq=%u accepted=%u credited=%d",
+		if (!valid) {
+			sp->want_reconnect = true;
+			break;
+		}
+		/* Account outside send_lock: account_shares takes proxy_lock. */
+		account_shares(proxi, (double)ok.new_shares_sum, true);
+		LOGINFO("SV2 proxy %d SubmitShares.Success last_seq=%u accepted=%u sum=%"PRIu64,
 			proxi->id, ok.last_sequence_number, ok.new_submits_accepted_count,
-			credited);
+			ok.new_shares_sum);
 		break;
 	}
 	case SV2_MSG_SUBMIT_SHARES_ERROR: {
 		struct sv2_submit_shares_error err;
-		struct sv2_pending_share *ps;
 		double diff = 0;
-		bool found = false;
-		uint32_t seq;
+		bool found;
 
 		if (!sv2_decode_submit_shares_error(pay, pl, &err))
 			break;
-		seq = err.sequence_number;
-		/* As above: unlink under send_lock, account after releasing it. */
 		mutex_lock(&sp->send_lock);
-		HASH_FIND(hh, sp->pending, &seq, sizeof(uint32_t), ps);
-		if (ps) {
-			diff = ps->diff;
-			found = true;
-			HASH_DEL(sp->pending, ps);
-			dealloc(ps);
-		}
+		found = err.channel_id == sp->channel_id &&
+			sv2_proxy_reject_share(sp, err.sequence_number, &diff, time(NULL));
 		mutex_unlock(&sp->send_lock);
 		if (found)
 			account_shares(proxi, diff, false);
+		else
+			sp->want_reconnect = true;
 		LOGNOTICE("SV2 proxy %d SubmitShares.Error seq=%u: %s",
 			  proxi->id, err.sequence_number, err.error_code);
 		break;
@@ -4242,6 +4629,10 @@ static bool sv2_proxy_service(proxy_instance_t *proxi, connsock_t *cs)
 		break;
 	}
 
+	mutex_lock(&sp->send_lock);
+	if (sp->unanswered && time(NULL) - sp->last_share_response >= SV2_PROXY_ACK_TIMEOUT)
+		sp->want_reconnect = true;
+	mutex_unlock(&sp->send_lock);
 	/* A Reconnect frame asks us to drop and re-handshake. */
 	if (sp->want_reconnect)
 		return false;
@@ -4655,7 +5046,6 @@ static void *proxy_recv(void *arg)
 	while (42) {
 		bool message = false, hup = false;
 		share_msg_t *share, *tmpshare;
-		notify_instance_t *ni, *tmp;
 		/* Initialised: the timeout/error branch below reaches the drain
 		 * loop's read_socket_line without otherwise setting it, and a
 		 * HUP arriving without EPOLLIN skips the assignment at EPOLLIN
@@ -4687,16 +5077,7 @@ static void *proxy_recv(void *arg)
 		now = time(NULL);
 
 		/* Age old notifications older than 10 mins old */
-		mutex_lock(&gdata->notify_lock);
-		HASH_ITER(hh, gdata->notify_instances, ni, tmp) {
-			if (HASH_COUNT(gdata->notify_instances) < 3)
-				break;
-			if (ni->notify_time < now - 600) {
-				HASH_DEL(gdata->notify_instances, ni);
-				clear_notify(ni);
-			}
-		}
-		mutex_unlock(&gdata->notify_lock);
+		age_notifies(gdata, now);
 
 		/* Similary with shares older than 2 mins without response */
 		mutex_lock(&gdata->share_lock);
@@ -4857,7 +5238,6 @@ static void *userproxy_recv(void __maybe_unused *arg)
 		proxy_instance_t *proxy, *tmpproxy;
 		bool message = false, hup = false;
 		share_msg_t *share, *tmpshare;
-		notify_instance_t *ni, *tmp;
 		connsock_t *cs;
 		float timeout;
 		time_t now;
@@ -4887,16 +5267,7 @@ static void *userproxy_recv(void __maybe_unused *arg)
 
 		now = time(NULL);
 
-		mutex_lock(&gdata->notify_lock);
-		HASH_ITER(hh, gdata->notify_instances, ni, tmp) {
-			if (HASH_COUNT(gdata->notify_instances) < 3)
-				break;
-			if (ni->notify_time < now - 600) {
-				HASH_DEL(gdata->notify_instances, ni);
-				clear_notify(ni);
-			}
-		}
-		mutex_unlock(&gdata->notify_lock);
+		age_notifies(gdata, now);
 
 		/* Similary with shares older than 2 mins without response */
 		mutex_lock(&gdata->share_lock);
@@ -5165,10 +5536,6 @@ static void parse_addproxy(gdata_t *gdata, const int sockd, const char *buf)
 		ckpool.proxyurl = ckrealloc(ckpool.proxyurl, sizeof(char *) * ckpool.proxies);
 		ckpool.proxyauth = ckrealloc(ckpool.proxyauth, sizeof(char *) * ckpool.proxies);
 		ckpool.proxypass = ckrealloc(ckpool.proxypass, sizeof(char *) * ckpool.proxies);
-		if (ckpool.proxyjds) {
-			ckpool.proxyjds = ckrealloc(ckpool.proxyjds, sizeof(char *) * ckpool.proxies);
-			ckpool.proxyjds[id] = NULL;
-		}
 		ckpool.proxyurl[id] = url;
 		ckpool.proxyauth[id] = auth;
 		ckpool.proxypass[id] = pass;
@@ -5203,8 +5570,10 @@ static void delete_proxy(gdata_t *gdata, proxy_instance_t *proxy)
 	/* Remove the proxy from the master list first */
 	mutex_lock(&gdata->lock);
 	HASH_DEL(gdata->proxies, proxy);
-	/* Disable all its threads */
-	pthread_cancel(proxy->pth_precv);
+	/* Disable all its threads. A userproxy added without one, being non
+	 * global, has a zeroed pth_precv that must not be cancelled. */
+	if (proxy->pth_precv)
+		pthread_cancel(proxy->pth_precv);
 	close_proxy_socket(proxy, proxy);
 	mutex_unlock(&gdata->lock);
 
@@ -5406,7 +5775,7 @@ static yyjson_mut_val *__proxystats(yyjson_mut_doc *doc, proxy_instance_t *proxy
 		int pending;
 
 		mutex_lock(&sp->send_lock);
-		pending = HASH_COUNT(sp->pending);
+		pending = sp->unanswered;
 		mutex_unlock(&sp->send_lock);
 		yyjson_mut_obj_add_int(doc, val, "sv2_channel", sp->channel_id);
 		yyjson_mut_obj_add_int(doc, val, "sv2_extranonce_size", sp->extranonce_size);
@@ -5645,21 +6014,21 @@ retry:
 	} else if (cmdmatch(buf, "list")) {
 		send_list(gdata, umsg->sockd);
 	} else if (cmdmatch(buf, "sublist")) {
-		send_sublist(gdata, umsg->sockd, buf + 8);
+		send_sublist(gdata, umsg->sockd, cmd_arg(buf, 8));
 	} else if (cmdmatch(buf, "addproxy")) {
-		parse_addproxy(gdata, umsg->sockd, buf + 9);
+		parse_addproxy(gdata, umsg->sockd, cmd_arg(buf, 9));
 	} else if (cmdmatch(buf, "delproxy")) {
-		parse_delproxy(gdata, umsg->sockd, buf + 9);
+		parse_delproxy(gdata, umsg->sockd, cmd_arg(buf, 9));
 	} else if (cmdmatch(buf, "enableproxy")) {
-		parse_ableproxy(gdata, umsg->sockd, buf + 12, false);
+		parse_ableproxy(gdata, umsg->sockd, cmd_arg(buf, 12), false);
 	} else if (cmdmatch(buf, "disableproxy")) {
-		parse_ableproxy(gdata, umsg->sockd, buf + 13, true);
+		parse_ableproxy(gdata, umsg->sockd, cmd_arg(buf, 13), true);
 	} else if (cmdmatch(buf, "proxystats")) {
-		parse_proxystats(gdata, umsg->sockd, buf + 11);
+		parse_proxystats(gdata, umsg->sockd, cmd_arg(buf, 11));
 	} else if (cmdmatch(buf, "subproxystats")) {
 		send_subproxystats(gdata, umsg->sockd);
 	} else if (cmdmatch(buf, "globaluser")) {
-		parse_globaluser(gdata, buf + 11);
+		parse_globaluser(gdata, cmd_arg(buf, 11));
 	} else if (cmdmatch(buf, "reconnect")) {
 		goto reconnect;
 	} else if (cmdmatch(buf, "submitblock:")) {
@@ -5672,6 +6041,11 @@ retry:
 			LOGWARNING("Got too short submitblock message");
 			goto retry;
 		}
+		/* Only node mode has a bitcoind */
+		if (unlikely(!cs)) {
+			LOGWARNING("No bitcoind to submit a block to");
+			goto retry;
+		}
 		LOGNOTICE("Submitting likely block solve share from upstream pool");
 		ret = submit_block(cs, buf + 12 + 64 + 1);
 		memset(buf + 12 + 64, 0, 1);
@@ -5682,6 +6056,8 @@ retry:
 			LOGWARNING("Got zero length submittxn");
 			goto retry;
 		}
+		if (unlikely(!cs))
+			goto retry;
 		submit_txn(cs, buf + 10);
 	} else if (cmdmatch(buf, "loglevel")) {
 		sscanf(buf, "loglevel=%d", &ckpool.loglevel);
@@ -5792,7 +6168,7 @@ static proxy_instance_t *__add_proxy(gdata_t *gdata, const int id)
 	if (!proxy_parse_sv2_url(proxy)) {
 		LOGWARNING("Disabling proxy %d: invalid SV2 upstream URL %s", id, proxy->url);
 		proxy->disabled = true;
-	} else if (!proxy->sv2 && ckpool.proxyjds && ckpool.proxyjds[id]) {
+	} else if (!proxy->sv2 && proxy_jds(id)) {
 		/*
 		 * Whether a url is SV2 is settled by the authority key in its path,
 		 * which validate_jd_config() cannot check: at config time a keyless
@@ -5832,23 +6208,27 @@ static void proxy_mode(proc_instance_t *pi)
 	sv2_jdc_start();
 #endif
 
+	/* Initialise the shared psend mutex and conditional once, before any
+	 * thread that may use them is launched. */
+	if (!ckpool.passthrough) {
+		mutex_init(&gdata->psend_lock);
+		cond_init(&gdata->psend_cond);
+	}
+
 	/* Create all our proxy structures and pointers */
 	for (i = 0; i < ckpool.proxies; i++) {
 		proxy = __add_proxy(gdata, i);
 		if (ckpool.passthrough) {
 			create_pthread(&proxy->pth_precv, passthrough_recv, proxy);
 			proxy->passsends = create_ckmsgq("passsend", &passthrough_send);
-		} else {
-			if (!i) {
-				mutex_init(&gdata->psend_lock);
-				cond_init(&gdata->psend_cond);
-			}
+		} else
 			prepare_proxy(proxy);
-			if (!i) {
-				create_pthread(&gdata->pth_uprecv, userproxy_recv, NULL);
-				create_pthread(&gdata->pth_psend, proxy_send, NULL);
-			}
-		}
+	}
+
+	/* One userproxy receiver and one proxy sender serve every proxy */
+	if (!ckpool.passthrough) {
+		create_pthread(&gdata->pth_uprecv, userproxy_recv, NULL);
+		create_pthread(&gdata->pth_psend, proxy_send, NULL);
 	}
 
 	proxy_loop(pi);

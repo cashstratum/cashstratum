@@ -216,6 +216,11 @@ func TestParseLineFamilies(t *testing.T) {
 				t.Errorf("%+v", e)
 			}
 		}},
+		{"sv2 accepted unnamed", "Block 975095 solved by (unknown) accepted on SV2/JD", KindSV2Accepted, func(t *testing.T, e Event) {
+			if e.Height != 975095 || e.Worker != "" || e.Address != "" || e.Protocol != "SV2" {
+				t.Errorf("%+v", e)
+			}
+		}},
 		{"sv2 hash", "SV2/JD block hash " + h2 + " network_diff 1000.5", KindSV2Hash, nil},
 		{"sv2 rejected", "SV2/JD block submit rejected/error height 975094 hash " + h2 + " by user1.rig01", KindSV2Rejected, func(t *testing.T, e Event) {
 			if e.Height != 975094 || e.Hash != h2 || e.Worker != "user1.rig01" {

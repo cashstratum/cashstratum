@@ -13,12 +13,19 @@ Usage: install-cashstratum-solo.sh --user USER --address CASHADDR --rpc-user USE
   --install-dir PATH    Pool directory (/opt/cashstratum)
   --destdir PATH        Stage files for inspection; never touch host services
   --no-start            Install unit without enabling or starting it
+  --sv2                 Build with Stratum V2 support (needs libsodium-dev and the
+                        src/secp256k1 sources). Fails unless the configure summary
+                        reports SV2 enabled. The choice is remembered in
+                        INSTALL_DIR/.sv2-build, so later runs keep building with it.
+  --disable-sv2         Build without Stratum V2 (the default) and forget a remembered --sv2
   --help                Show this help
 Set CASHSTRATUM_RPC_PASSWORD in the environment. RPC credentials are never printed.
 Install build prerequisites first (see docs/installation.md): C/C++ compiler,
 make, autoconf, automake, libtool, pkg-config, yasm, ZeroMQ development headers,
 git and python3. BCHN must be running and support getblocktemplate.
-Existing cashstratum.conf is preserved byte-for-byte and used for RPC validation.
+Existing cashstratum.conf is kept and used for RPC validation. It is left untouched
+except on a Stratum V2 build, where sv2_authority_key and sv2_static_key are added
+(rewriting the file as formatted JSON) when absent; values already set are kept.
 A staged install writes the unit under DESTDIR/etc/systemd/system; copy/activate
 only after inspecting the config and completing an explicit migration of old data.
 HELP
@@ -32,10 +39,13 @@ PAYOUT_ADDRESS=''
 RPC_URL=127.0.0.1:8332
 RPC_USER=''
 START=true
+SV2_REQUEST=''
 while (($#)); do
     case "$1" in
         --help|-h) usage; exit 0 ;;
         --no-start) START=false; shift ;;
+        --sv2) SV2_REQUEST=yes; shift ;;
+        --disable-sv2) SV2_REQUEST=no; shift ;;
         --source-dir|--ref|--destdir|--install-dir|--user|--address|--rpc-url|--rpc-user)
             (($# >= 2)) || { echo "Missing value for $1" >&2; exit 2; }
             case "$1" in
@@ -65,6 +75,19 @@ for dependency in python3 make autoconf automake pkg-config git; do
     command -v "$dependency" >/dev/null || { echo "Missing prerequisite: $dependency" >&2; exit 2; }
 done
 TARGET="$DESTDIR$INSTALL_DIR"
+# Stratum V2 is opt-in. A previous --sv2 install is remembered so an upgrade
+# does not silently rebuild the daemon without it; --disable-sv2 clears that.
+BUILD_SV2=false
+if [[ "$SV2_REQUEST" == yes ]]; then
+    BUILD_SV2=true
+elif [[ "$SV2_REQUEST" != no && -e "$TARGET/.sv2-build" ]]; then
+    BUILD_SV2=true
+    echo 'Previous install was built with Stratum V2; keeping it (pass --disable-sv2 to build without).'
+fi
+if [[ "$BUILD_SV2" == true ]] && ! pkg-config --exists libsodium; then
+    echo 'Stratum V2 needs libsodium development files (for example: apt-get install libsodium-dev).' >&2
+    exit 2
+fi
 # Refuse symlink targets so a staged inspection cannot accidentally write outside it.
 python3 - "$TARGET" <<'PY'
 import pathlib,sys
@@ -182,7 +205,28 @@ PY
     cd "$WORK_DIR/source"
     if [[ -f Makefile ]]; then make distclean >/dev/null 2>&1 || true; fi
     ./autogen.sh
-    ./configure --disable-sv2
+    if [[ "$BUILD_SV2" == true ]]; then
+        # A release tarball ships src/secp256k1 as a plain tree; a git clone
+        # carries it as a submodule that must be fetched first.
+        secp_header=src/secp256k1/include/secp256k1_ellswift.h
+        if [[ ! -f "$secp_header" && -e .git ]]; then
+            git submodule update --init --depth 1 src/secp256k1
+        fi
+        if [[ ! -f "$secp_header" ]]; then
+            echo 'Stratum V2 needs the src/secp256k1 sources; initialise that submodule in the checkout (git submodule update --init src/secp256k1).' >&2
+            exit 2
+        fi
+        configure_rc=0
+        ./configure --enable-sv2 >"$WORK_DIR/configure.out" 2>&1 || configure_rc=$?
+        cat "$WORK_DIR/configure.out"
+        ((configure_rc == 0)) || exit "$configure_rc"
+        if ! grep -Fq 'SV2 (Stratum V2).....: yes' "$WORK_DIR/configure.out"; then
+            echo 'Stratum V2 was requested but configure did not enable it; refusing to install.' >&2
+            exit 1
+        fi
+    else
+        ./configure --disable-sv2
+    fi
     make -j"$(getconf _NPROCESSORS_ONLN)"
 )
 # Install only after the complete build and node validation have succeeded.
@@ -207,8 +251,34 @@ for binary in ckpool ckpmsg notifier; do
     install -m 755 "$WORK_DIR/source/src/$binary" "$TARGET/$output.new"
     mv -f "$TARGET/$output.new" "$TARGET/$output"
 done
+if [[ "${BUILD_SV2:-false}" == true ]]; then
+    : > "$TARGET/.sv2-build"
+else
+    rm -f "$TARGET/.sv2-build"
+fi
 if [[ ! -e "$TARGET/cashstratum.conf" ]]; then
     install -m 600 "$WORK_DIR/cashstratum.conf" "$TARGET/cashstratum.conf"
+fi
+# A Stratum V2 build keeps its Noise keys under the install directory. The default
+# location is the socket directory under /tmp, which a reboot empties, and the next
+# start would hand clients a different authority key. Only absent settings are added;
+# values and key files the operator already has are left alone.
+KEYS_PERSISTED=false
+if [[ "${BUILD_SV2:-false}" == true ]]; then
+    legacy_keys=/tmp/cashstratum
+    [[ -z "$DESTDIR" ]] || legacy_keys=''
+    persist_helper="$WORK_DIR/source/scripts/sv2-persist-keys.py"
+    [[ -f "$persist_helper" ]] || persist_helper="$(dirname "${BASH_SOURCE[0]}")/sv2-persist-keys.py"
+    persist_rc=0
+    python3 "$persist_helper" --conf "$TARGET/cashstratum.conf" \
+        --key-dir "$INSTALL_DIR/sv2" --disk-dir "$TARGET/sv2" --legacy-dir "$legacy_keys" --owner "$SERVICE_USER" \
+        || persist_rc=$?
+    case $persist_rc in
+        0) KEYS_PERSISTED=true ;;
+        # 3: configuration not parseable, left unchanged. The install still succeeds.
+        3) echo "Warning: Stratum V2 key paths were NOT added to $TARGET/cashstratum.conf; set sv2_authority_key and sv2_static_key to a persistent directory by hand." >&2 ;;
+        *) exit "$persist_rc" ;;
+    esac
 fi
 if [[ -f "$WORK_DIR/source/clean-old-blocks.sh" ]]; then
     install -m 755 "$WORK_DIR/source/clean-old-blocks.sh" "$TARGET/clean-old-blocks.sh"
@@ -243,5 +313,13 @@ fi
 # Past this point the new install is live and validated; stop guarding it.
 rollback_needed=false
 printf 'CashStratum installed at %s. Existing configuration and legacy directories preserved.\n' "$TARGET"
-printf 'Only Stratum V1 is configured (port 3333). No cleanup schedule was enabled.\n'
+if [[ "${BUILD_SV2:-false}" == true ]]; then
+    if [[ "$KEYS_PERSISTED" == true ]]; then
+        printf 'Built with Stratum V2 support; Noise keys persist under %s/sv2. No cleanup schedule was enabled.\n' "$INSTALL_DIR"
+    else
+        printf 'Built with Stratum V2 support; Noise key paths were NOT configured (see the warning above). No cleanup schedule was enabled.\n'
+    fi
+else
+    printf 'Only Stratum V1 is configured (port 3333). No cleanup schedule was enabled.\n'
+fi
 printf 'Optional Go API/notifier components are installed separately; see api/README.md and api/NOTIFIER.md.\n'

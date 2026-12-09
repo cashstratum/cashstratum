@@ -34,6 +34,12 @@
  * still have a finite ceiling so a compromised peer cannot grow the recv
  * buffer without bound. */
 #define MAX_REMOTE_MSGSIZE (16 * 1024 * 1024)
+/* A passthrough parent multiplexes many clients and carries base64 encoded
+ * SV2 frames, so its lines may exceed a miner's MAX_MSGSIZE. */
+#define MAX_PASSTHROUGH_MSGSIZE (64 * 1024)
+/* Largest decrypted SV2 frame a passthrough will carry upstream. Mining
+ * frames from a miner are well under 2KB; SetupConnection is the largest. */
+#define SV2_PASSTHROUGH_MAX_FRAME 16384
 
 typedef struct client_instance client_instance_t;
 typedef struct sender_send sender_send_t;
@@ -54,6 +60,10 @@ struct client_instance {
 
 	/* Have we disabled this client to be removed when there are no refs? */
 	bool invalid;
+
+	/* Why it was disabled, set with invalid under cdata->lock. The first
+	 * drop wins, so any later look at a dropped client gives this reason. */
+	int drop_reason; /* enum drop_reason */
 
 	/* For dead_clients list */
 	client_instance_t *dead_next;
@@ -124,6 +134,10 @@ struct client_instance {
 	time_t sv2_setup_time;
 	/* Mining: Open*Channel.Success. JD: AllocateMiningJobToken.Success. */
 	bool sv2_has_channel;
+	/* Passthrough: the upstream has been sent this client's address */
+	bool sv2_pt_noted;
+	/* The SV2 or JD layer has been told about this client */
+	bool sv2_noted;
 #endif
 };
 
@@ -347,6 +361,9 @@ int64_t connector_newclientid(void)
 
 /* Accepts incoming connections on the server socket and generates client
  * instances */
+static int invalidate_client(cdata_t *cdata, client_instance_t *client,
+			     const int reason, const int err);
+
 static int accept_client(cdata_t *cdata, const int epfd, const uint64_t server)
 {
 	int fd, port, no_clients, sockd;
@@ -436,6 +453,20 @@ static int accept_client(cdata_t *cdata, const int epfd, const uint64_t server)
 #ifdef HAVE_SV2
 	if (ckpool.server_sv2 && server < (uint64_t)ckpool.serverurls &&
 	    ckpool.server_sv2[server]) {
+		/* A passthrough can only carry SV2 clients to an upstream pool
+		 * that says it accepts them. */
+		if (ckpool.passthrough && !generator_passthrough_sv2()) {
+			static time_t last_pt_warn;
+
+			if (time(NULL) - last_pt_warn >= 60) {
+				LOGWARNING("Rejecting SV2 client %s: passthrough upstream does not accept SV2",
+					   client->address_name);
+				last_pt_warn = time(NULL);
+			}
+			Close(fd);
+			recycle_client(cdata, client);
+			return 0;
+		}
 		/*
 		 * Reserve HS slot before keys/ECDH so rate limits cannot be
 		 * TOCTOUed past and expensive work is not free under flood.
@@ -481,35 +512,30 @@ static int accept_client(cdata_t *cdata, const int epfd, const uint64_t server)
 	}
 #endif
 
-	ck_wlock(&cdata->lock);
-	client->id = cdata->client_ids++;
-	HASH_ADD_I64(cdata->clients, id, client);
-	cdata->nfds++;
-	ck_wunlock(&cdata->lock);
-
-#ifdef HAVE_SV2
-	if (client->sv2) {
-		if (client->sv2_jd)
-			sv2_jd_note_client(client->id, client->address_name, (int)server);
-		else
-			sv2_strat_note_client(client->id, client->address_name, (int)server);
-	}
-#endif
-
-	/* We increase the ref count on this client as epoll creates a pointer
-	 * to it. We drop that reference when the socket is closed which
-	 * removes it automatically from the epoll list. */
-	__inc_instance_ref(client);
+	/* Fully set up before other threads can find it in the table */
 	client->fd = fd;
 	client->accept_time = time(NULL);
 	optlen = sizeof(client->sendbufsize);
 	getsockopt(fd, SOL_SOCKET, SO_SNDBUF, &client->sendbufsize, &optlen);
 	LOGDEBUG("Client sendbufsize detected as %d", client->sendbufsize);
 
+	ck_wlock(&cdata->lock);
+	client->id = cdata->client_ids++;
+	/* We increase the ref count on this client as epoll creates a pointer
+	 * to it. We drop that reference when the client is dropped, removing
+	 * it from the epoll list. */
+	__inc_instance_ref(client);
+	HASH_ADD_I64(cdata->clients, id, client);
+	cdata->nfds++;
+	ck_wunlock(&cdata->lock);
+
 	event.data.u64 = client->id;
 	event.events = EPOLLIN | EPOLLRDHUP | EPOLLONESHOT;
 	if (unlikely(epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &event) < 0)) {
 		LOGERR("Failed to epoll_ctl add in accept_client");
+		/* Drop it properly rather than leave it in the table */
+		inc_instance_ref(cdata, client);
+		invalidate_client(cdata, client, DR_OTHER, 0);
 		dec_instance_ref(cdata, client);
 		return 0;
 	}
@@ -517,16 +543,21 @@ static int accept_client(cdata_t *cdata, const int epfd, const uint64_t server)
 	return 1;
 }
 
-static int __drop_client(cdata_t *cdata, client_instance_t *client)
+static int __drop_client(cdata_t *cdata, client_instance_t *client, const int reason)
 {
 	int ret = -1;
 
 	if (client->invalid)
 		goto out;
+	client->drop_reason = reason;
 	client->invalid = true;
 	ret = client->fd;
-	/* Closing the fd will automatically remove it from the epoll list */
-	Close(client->fd);
+	/* Stop its events and shut the connection down now, but only close
+	 * the fd once no reference to the client is left, when it's recycled.
+	 * Closed now, a new client could be given the same fd while another
+	 * thread still reads or writes it for this one. */
+	epoll_ctl(cdata->epfd, EPOLL_CTL_DEL, client->fd, NULL);
+	shutdown(client->fd, SHUT_RDWR);
 	HASH_DEL(cdata->clients, client);
 	DL_APPEND2(cdata->dead_clients, client, dead_prev, dead_next);
 	/* This is the reference to this client's presence in the
@@ -544,6 +575,23 @@ static void stratifier_drop_id(const int64_t id, const int reason, const int err
 	sprintf(buf, "dropclient=%"PRId64",%d,%d", id, reason, err);
 	send_proc(ckpool.stratifier, buf);
 }
+
+#ifdef HAVE_SV2
+/* Each kind of client only has state in one place, so don't make SV1 clients
+ * leaving wait on the locks for SV2 state they don't have. The stratifier
+ * knows an SV2 client's mining sessions by ids of their own, not by this one,
+ * so the reason travels with the close of each of them. */
+static void sv2_drop_id(const int64_t id, const int reason, const bool sv2,
+			const bool sv2_jd, const bool passthrough)
+{
+	if (sv2_jd)
+		sv2_jd_drop_client(id);
+	else if (sv2)
+		sv2_strat_drop_client_reason(id, reason);
+	else if (passthrough)
+		sv2_strat_drop_passthrough(id, reason);
+}
+#endif
 
 /* Complete the side effects after __drop_client has atomically invalidated and
  * unhashed a client under cdata->lock. Client must hold a reference count. */
@@ -566,8 +614,7 @@ static int finish_drop_client(cdata_t *cdata, client_instance_t *client, int fd,
 		LOGDEBUG("Connector dropped fd %d", fd);
 		stratifier_drop_id(client_id, reason, err);
 #ifdef HAVE_SV2
-		sv2_strat_drop_client(client_id);
-		sv2_jd_drop_client(client_id);
+		sv2_drop_id(client_id, reason, client->sv2, client->sv2_jd, passthrough);
 #endif
 	}
 
@@ -595,19 +642,27 @@ static void stratifier_drop_client(const client_instance_t *client, const int re
  * regularly but keep the instances in a linked list until their ref count
  * drops to zero when we can remove them lazily. Client must hold a reference
  * count. */
+static void cull_dead_clients(cdata_t *cdata);
+
 static int finish_invalidate_client(cdata_t *cdata, client_instance_t *client,
 				    int ret, const int reason, const int err)
 {
-	client_instance_t *dead, *tmp;
-
 	ret = finish_drop_client(cdata, client, ret, reason, err);
 	if ((!ckpool.passthrough || ckpool.node) && !client->passthrough)
 		stratifier_drop_client(client, reason, err);
 	if (ckpool.passthrough)
 		generator_drop_client(client);
+	cull_dead_clients(cdata);
 
-	/* Cull old unused clients lazily when there are no more reference
-	 * counts for them. */
+	return ret;
+}
+
+/* Recycle dropped clients once there are no more reference counts for them,
+ * only then closing their fds. */
+static void cull_dead_clients(cdata_t *cdata)
+{
+	client_instance_t *dead, *tmp;
+
 	ck_wlock(&cdata->lock);
 	DL_FOREACH_SAFE2(cdata->dead_clients, dead, tmp, dead_next) {
 		if (!dead->ref) {
@@ -622,8 +677,6 @@ static int finish_invalidate_client(cdata_t *cdata, client_instance_t *client,
 		}
 	}
 	ck_wunlock(&cdata->lock);
-
-	return ret;
 }
 
 static int invalidate_client(cdata_t *cdata, client_instance_t *client,
@@ -632,7 +685,7 @@ static int invalidate_client(cdata_t *cdata, client_instance_t *client,
 	int ret;
 
 	ck_wlock(&cdata->lock);
-	ret = __drop_client(cdata, client);
+	ret = __drop_client(cdata, client, reason);
 	ck_wunlock(&cdata->lock);
 	return finish_invalidate_client(cdata, client, ret, reason, err);
 }
@@ -640,7 +693,12 @@ static int invalidate_client(cdata_t *cdata, client_instance_t *client,
 static void drop_all_clients(cdata_t *cdata)
 {
 	client_instance_t *client, *tmp;
-	int64_t *ids = NULL;
+	struct dropped {
+		int64_t id;
+		bool passthrough;
+		bool sv2;
+		bool sv2_jd;
+	} *drops = NULL;
 	int n = 0, i;
 
 	/*
@@ -650,23 +708,27 @@ static void drop_all_clients(cdata_t *cdata)
 	 */
 	ck_wlock(&cdata->lock);
 	HASH_ITER(hh, cdata->clients, client, tmp) {
-		int64_t id = client->id;
+		struct dropped drop = { .id = client->id, .passthrough = client->passthrough };
 
-		if (__drop_client(cdata, client) > -1) {
-			ids = ckrealloc(ids, (n + 1) * sizeof(*ids));
-			ids[n++] = id;
+#ifdef HAVE_SV2
+		drop.sv2 = client->sv2;
+		drop.sv2_jd = client->sv2_jd;
+#endif
+		if (__drop_client(cdata, client, DR_DROPALL) > -1) {
+			drops = ckrealloc(drops, (n + 1) * sizeof(*drops));
+			drops[n++] = drop;
 		}
 	}
 	ck_wunlock(&cdata->lock);
 
 	for (i = 0; i < n; i++) {
-		stratifier_drop_id(ids[i], DR_DROPALL, 0);
+		stratifier_drop_id(drops[i].id, DR_DROPALL, 0);
 #ifdef HAVE_SV2
-		sv2_strat_drop_client(ids[i]);
-		sv2_jd_drop_client(ids[i]);
+		sv2_drop_id(drops[i].id, DR_DROPALL, drops[i].sv2, drops[i].sv2_jd,
+			    drops[i].passthrough);
 #endif
 	}
-	dealloc(ids);
+	dealloc(drops);
 }
 
 static void send_client(cdata_t *cdata, int64_t id, char *buf);
@@ -765,6 +827,9 @@ static void strip_reserved_keys(yyjson_mut_val *root, const bool strip_address)
 {
 	yyjson_mut_obj_remove_key(root, "client_id");
 	yyjson_mut_obj_remove_key(root, "server");
+	/* Only a passthrough may carry SV2 frames, read before this, so an SV1
+	 * client behind one can't pass them upstream as its own */
+	yyjson_mut_obj_remove_key(root, "sv2");
 	if (strip_address)
 		yyjson_mut_obj_remove_key(root, "address");
 }
@@ -779,6 +844,143 @@ static client_instance_t *ref_client_by_id(cdata_t *cdata, int64_t id);
 
 /* SV2 binary path: Noise reassembly, decrypt, stratifier handle, encrypt reply.
  * Returns false to drop. */
+/* Plain passthrough mode, where SV2 clients terminate Noise here and their
+ * decrypted frames are carried to the upstream pool. */
+static bool sv2_passthrough(void)
+{
+	return ckpool.passthrough && !ckpool.node && !ckpool.redirector;
+}
+
+static void drop_passthrough_client(cdata_t *cdata, const int64_t id);
+
+/* Passthrough: carry a decrypted SV2 frame from a local client to the
+ * upstream pool, which runs the SV2 mining logic for it. The first frame
+ * also carries the client's address. */
+static bool passthrough_sv2_forward(client_instance_t *client, const uint8_t *frame,
+				    const size_t len)
+{
+	yyjson_mut_doc *doc;
+	yyjson_mut_val *root;
+	char *b64;
+
+	if (unlikely(len > SV2_PASSTHROUGH_MAX_FRAME)) {
+		LOGNOTICE("SV2 client %"PRId64" frame of %zu bytes too large to pass through, dropping",
+			  client->id, len);
+		return false;
+	}
+	if (unlikely(!generator_passthrough_sv2())) {
+		LOGINFO("SV2 client %"PRId64" dropped: passthrough upstream unavailable or lacks SV2",
+			client->id);
+		return false;
+	}
+	b64 = bin2base64(frame, len);
+	doc = yyjson_mut_doc_new(&ckyyalc);
+	root = yyjson_mut_obj(doc);
+	yyjson_mut_doc_set_root(doc, root);
+	yyjson_mut_obj_add_sint(doc, root, "client_id", client->id);
+	if (!client->sv2_pt_noted) {
+		yyjson_mut_obj_add_str(doc, root, "address", client->address_name);
+		client->sv2_pt_noted = true;
+	}
+	yyjson_mut_obj_add_str(doc, root, "sv2", b64);
+	/* Serialises and frees doc before returning */
+	generator_add_send(doc);
+	dealloc(b64);
+	return true;
+}
+
+/* Passthrough: deliver an SV2 frame the upstream pool sent for local client
+ * id, encrypting it for the client on its sender shard. */
+static void passthrough_sv2_deliver(cdata_t *cdata, const int64_t id, const char *b64)
+{
+	client_instance_t *client;
+	uint8_t *plain;
+	size_t len;
+
+	plain = base642bin(b64, &len);
+	if (unlikely(!plain || len < SV2_FRAME_HEADER_LEN ||
+		     len > SV2_FRAME_HEADER_LEN + SV2_MAX_MINING_PAYLOAD)) {
+		LOGWARNING("Passthrough upstream sent invalid SV2 frame for client %"PRId64, id);
+		dealloc(plain);
+		return;
+	}
+	client = ref_client_by_id(cdata, id);
+	if (unlikely(!client)) {
+		LOGDEBUG("Passthrough SV2 frame for missing client %"PRId64, id);
+		dealloc(plain);
+		return;
+	}
+	if (likely(client->sv2 && !client->sv2_jd))
+		send_client_bin(cdata, client, plain, (int)len);
+	else
+		dealloc(plain);
+	dec_instance_ref(cdata, client);
+}
+
+/* Upstream pool: send an SV2 frame for a passthrough subclient back to its
+ * passthrough, which encrypts it for the client. */
+static void passthrough_sv2_send(cdata_t *cdata, const int64_t id, uint8_t *plain,
+				 const size_t len)
+{
+	char *b64, *msg;
+
+	b64 = bin2base64(plain, len);
+	dealloc(plain);
+	ASPRINTF(&msg, "{\"client_id\":%"PRId64",\"sv2\":\"%s\"}\n", (int64_t)(id & 0xffffffffll), b64);
+	dealloc(b64);
+	send_client(cdata, id, msg);
+}
+
+/* Upstream pool: an SV2 frame a passthrough carried from one of its clients.
+ * The passthrough terminated Noise, so the SV2 mining logic runs here for
+ * the subclient exactly as for a directly connected SV2 client. */
+static void passthrough_sv2_recv(cdata_t *cdata, client_instance_t *client,
+				 const int64_t passthrough_id, yyjson_mut_val *root)
+{
+	const char *b64 = yyjson_mut_get_str(yyjson_mut_obj_get(root, "sv2"));
+	const char *address = yyjson_mut_get_str(yyjson_mut_obj_get(root, "address"));
+	uint8_t *frame, *rplain;
+	size_t len, rlen = 0;
+
+	frame = base642bin(b64, &len);
+	if (unlikely(!frame || len < SV2_FRAME_HEADER_LEN ||
+		     len > SV2_FRAME_HEADER_LEN + SV2_MAX_MINING_PAYLOAD)) {
+		LOGNOTICE("Passthrough %"PRId64" sent invalid SV2 frame for client %"PRId64", dropping it",
+			  client->id, (int64_t)(passthrough_id & 0xffffffffll));
+		dealloc(frame);
+		sv2_strat_drop_client_reason(passthrough_id, DR_SV2_PROTO);
+		drop_passthrough_client(cdata, passthrough_id);
+		return;
+	}
+	/* Sent with the subclient's first frame, before any channel exists.
+	 * Subclients share the passthrough's server for listen port policy,
+	 * as SV1 passthrough subclients do. */
+	if (address) {
+		struct in6_addr a6;
+		struct in_addr a4;
+
+		/* It decides the subclient's source for channel limits, so it
+		 * must be an address, not anything the passthrough likes */
+		if (strlen(address) >= INET6_ADDRSTRLEN ||
+		    (inet_pton(AF_INET, address, &a4) != 1 &&
+		     inet_pton(AF_INET6, address, &a6) != 1))
+			address = client->address_name;
+		if (unlikely(!sv2_strat_note_client(passthrough_id, address, client->server))) {
+			LOGNOTICE("Passthrough %"PRId64" has maxsubclients SV2 clients, dropping client %"PRId64,
+				  client->id, (int64_t)(passthrough_id & 0xffffffffll));
+			dealloc(frame);
+			drop_passthrough_client(cdata, passthrough_id);
+			return;
+		}
+	}
+	rplain = sv2_strat_handle_frame(passthrough_id, frame, len, &rlen);
+	dealloc(frame);
+	if (rplain && rlen)
+		passthrough_sv2_send(cdata, passthrough_id, rplain, rlen);
+	else
+		dealloc(rplain);
+}
+
 static bool parse_client_msg_sv2(cdata_t *cdata, client_instance_t *client, int *reason,
 				 int *err)
 {
@@ -837,6 +1039,17 @@ static bool parse_client_msg_sv2(cdata_t *cdata, client_instance_t *client, int 
 	}
 	dealloc(reply);
 
+	/* Done here rather than on accept, as these take sv2_lock or jd_lock,
+	 * which the receiver thread must never wait on. Only one thread reads a
+	 * client at a time. */
+	if (nframes && !client->sv2_noted && !ckpool.passthrough) {
+		client->sv2_noted = true;
+		if (client->sv2_jd)
+			sv2_jd_note_client(client->id, client->address_name, client->server);
+		else
+			sv2_strat_note_client(client->id, client->address_name, client->server);
+	}
+
 	for (i = 0; i < nframes; i++) {
 		size_t rlen = 0;
 		uint8_t *rplain;
@@ -861,7 +1074,19 @@ static bool parse_client_msg_sv2(cdata_t *cdata, client_instance_t *client, int 
 		if (client->sv2_jd)
 			rplain = sv2_jd_handle_frame(client->id, frames[i],
 						     frame_lens[i], &rlen);
-		else
+		else if (sv2_passthrough()) {
+			if (unlikely(!passthrough_sv2_forward(client, frames[i],
+							       frame_lens[i]))) {
+				for (; i < nframes; i++)
+					dealloc(frames[i]);
+				dealloc(frames);
+				dealloc(frame_lens);
+				*reason = DR_SV2_PROTO;
+				return false;
+			}
+			dealloc(frames[i]);
+			continue;
+		} else
 			rplain = sv2_strat_handle_frame(client->id, frames[i],
 							frame_lens[i], &rlen);
 
@@ -873,6 +1098,20 @@ static bool parse_client_msg_sv2(cdata_t *cdata, client_instance_t *client, int 
 	}
 	dealloc(frames);
 	dealloc(frame_lens);
+	/* Handling a frame recreates the SV2 or JD client if it's gone, so if
+	 * this client was dropped while we were, nothing would drop that again.
+	 * Its drop happens after it's marked invalid, so either that drop or
+	 * this one comes after anything recreated here. Whichever runs first
+	 * closes the sessions, so this one carries the reason the client was
+	 * dropped for too. */
+	if (unlikely(__atomic_load_n(&client->invalid, __ATOMIC_ACQUIRE)) && !ckpool.passthrough) {
+		int drop_reason;
+
+		ck_rlock(&cdata->lock);
+		drop_reason = client->drop_reason;
+		ck_runlock(&cdata->lock);
+		sv2_drop_id(client->id, drop_reason, client->sv2, client->sv2_jd, false);
+	}
 	return true;
 }
 
@@ -918,6 +1157,23 @@ static void send_client_bin(cdata_t *cdata, client_instance_t *client,
 	queue_sender_send(cdata, client, ss);
 }
 
+void connector_sv2_no_channels(int64_t client_id)
+{
+	cdata_t *cdata = ckpool.cdata;
+	client_instance_t *client;
+
+	if (!cdata)
+		return;
+	/* Given as long to open another as after SetupConnection */
+	ck_wlock(&cdata->lock);
+	HASH_FIND_I64(cdata->clients, &client_id, client);
+	if (client && client->sv2 && !client->sv2_jd && client->sv2_has_channel) {
+		client->sv2_has_channel = false;
+		client->sv2_setup_time = time(NULL);
+	}
+	ck_wunlock(&cdata->lock);
+}
+
 void connector_sv2_send_plain(int64_t client_id, uint8_t *plain, size_t plainlen)
 {
 	cdata_t *cdata = ckpool.cdata;
@@ -925,6 +1181,11 @@ void connector_sv2_send_plain(int64_t client_id, uint8_t *plain, size_t plainlen
 
 	if (!cdata || !plain) {
 		dealloc(plain);
+		return;
+	}
+	/* A passthrough subclient: its passthrough encrypts for it */
+	if (subclient(client_id)) {
+		passthrough_sv2_send(cdata, client_id, plain, plainlen);
 		return;
 	}
 	client = ref_client_by_id(cdata, client_id);
@@ -942,6 +1203,15 @@ void connector_sv2_send_plain(int64_t client_id, uint8_t *plain, size_t plainlen
 
 /* Client is holding a reference count from being on the epoll list. Returns
  * true if we will still be receiving messages from this client. */
+static unsigned long client_max_msgsize(const client_instance_t *client)
+{
+	if (client->remote)
+		return MAX_REMOTE_MSGSIZE;
+	if (client->passthrough)
+		return MAX_PASSTHROUGH_MSGSIZE;
+	return MAX_MSGSIZE;
+}
+
 static bool parse_client_msg(cdata_t *cdata, client_instance_t *client, int *reason, int *err)
 {
 	yyjson_doc *sdoc;
@@ -955,8 +1225,9 @@ static bool parse_client_msg(cdata_t *cdata, client_instance_t *client, int *rea
 
 retry:
 	if (unlikely(client->bufofs > MAX_MSGSIZE)) {
-		/* Remote clients are allowed a larger but finite ceiling. */
-		if (unlikely(!client->remote || client->bufofs > MAX_REMOTE_MSGSIZE)) {
+		/* Remote and passthrough clients are allowed a larger but
+		 * finite ceiling. */
+		if (unlikely(client->bufofs > client_max_msgsize(client))) {
 			LOGNOTICE("Client id %"PRId64" fd %d overloaded buffer without EOL, disconnecting",
 				client->id, client->fd);
 			*reason = DR_BUF_OVERLOAD;
@@ -1000,8 +1271,7 @@ reparse:
 
 	/* Do something useful with this message now */
 	buflen = eol - client->buf + 1;
-	if (unlikely(buflen > MAX_MSGSIZE &&
-		     (!client->remote || buflen > MAX_REMOTE_MSGSIZE))) {
+	if (unlikely((unsigned long)buflen > client_max_msgsize(client))) {
 		LOGNOTICE("Client id %"PRId64" fd %d message oversize, disconnecting", client->id, client->fd);
 		*reason = DR_MSG_OVERSIZE;
 		return false;
@@ -1035,7 +1305,30 @@ reparse:
 			 * fails both comparisons here. */
 			if (unlikely(!(subclient_id >= 0 && subclient_id < 4294967296.0)))
 				subclient_id = 0;
-			passthrough_id = (client->id << 32) | (int64_t)subclient_id;
+			passthrough_id = (int64_t)(((uint64_t)client->id << 32) |
+						   (uint64_t)subclient_id);
+#ifdef HAVE_SV2
+			if (!ckpool.proxy) {
+				const char *method;
+
+				/* SV2 frames are handled here, never by the
+				 * stratifier's SV1 parser. */
+				if (yyjson_mut_obj_get(root, "sv2")) {
+					if (likely(subclient_id))
+						passthrough_sv2_recv(cdata, client, passthrough_id, root);
+					yyjson_mut_doc_free(doc);
+					goto next_msg;
+				}
+				/* A dropped SV2 subclient has no stratifier
+				 * instance of its own to terminate. */
+				method = yyjson_mut_get_str(yyjson_mut_obj_get(root, "method"));
+				if (method && !safecmp(method, "mining.term") &&
+				    sv2_strat_drop_client_reason(passthrough_id, DR_MINING_TERM)) {
+					yyjson_mut_doc_free(doc);
+					goto next_msg;
+				}
+			}
+#endif
 			/* Strip only after reading the remotely supplied subclient
 			 * id above, which is a legitimate input on this path. */
 			strip_reserved_keys(root, false);
@@ -1073,6 +1366,9 @@ reparse:
 		} else
 			yyjson_mut_doc_free(doc);
 	}
+#ifdef HAVE_SV2
+next_msg:
+#endif
 	client->bufofs -= buflen;
 	if (client->bufofs)
 		memmove(client->buf, client->buf + buflen, client->bufofs);
@@ -1286,12 +1582,25 @@ static void reap_idle_clients(cdata_t *cdata)
 			continue;
 		int fd = -1;
 
+#ifdef HAVE_SV2
+		/* Its last channel may have been noted as closing after another
+		 * had opened */
+		if (client->sv2 && !client->sv2_jd && !ckpool.passthrough &&
+		    sv2_strat_has_channel(client->id)) {
+			ck_wlock(&cdata->lock);
+			client->sv2_has_channel = true;
+			ck_wunlock(&cdata->lock);
+			dec_instance_ref(cdata, client);
+			continue;
+		}
+#endif
+
 		/* The final phase check and invalidation are one atomic operation
 		 * against event-worker progress updates. */
 		ck_wlock(&cdata->lock);
 		expired = client_pre_session_expired(client, now_t, &timeout, &why);
 		if (expired)
-			fd = __drop_client(cdata, client);
+			fd = __drop_client(cdata, client, DR_PRE_SESSION_IDLE);
 		ck_wunlock(&cdata->lock);
 		if (!expired) {
 			dec_instance_ref(cdata, client);
@@ -1307,6 +1616,10 @@ static void reap_idle_clients(cdata_t *cdata)
 		finish_invalidate_client(cdata, client, fd, DR_PRE_SESSION_IDLE, 0);
 		dec_instance_ref(cdata, client);
 	}
+	/* Dropped clients are otherwise only recycled, closing their fds, when
+	 * another is dropped. The unlocked look is only a hint. */
+	if (cdata->dead_clients)
+		cull_dead_clients(cdata);
 }
 
 static void expire_redirector_shares(cdata_t *cdata)
@@ -1322,11 +1635,38 @@ static void expire_redirector_shares(cdata_t *cdata)
 	ck_wunlock(&cdata->lock);
 }
 
+/* Once a second, reap sockets that never became sessions, expire redirector
+ * shares and send SV2 share acknowledgements that have waited long enough.
+ * Dropping an SV2 client and the acknowledgements take sv2_lock or jd_lock, so
+ * this has its own thread rather than holding up the receiver. */
+static void *housekeeper(void *arg)
+{
+	cdata_t *cdata = (cdata_t *)arg;
+
+	pthread_detach(pthread_self());
+	rename_proc("chousekeep");
+
+	while (!ckpool.stratifier_ready)
+		cksleep_ms(10);
+	while (42) {
+		cksleep_ms(1000);
+		reap_idle_clients(cdata);
+		if (ckpool.redirector)
+			expire_redirector_shares(cdata);
+#ifdef HAVE_SV2
+		/* Not only with sv2urls: SV2 miners can also arrive through
+		 * passthrough */
+		if (!ckpool.passthrough)
+			sv2_strat_flush_aged_shares();
+#endif
+	}
+	return NULL;
+}
+
 /* Waits on fds ready to read on from the list stored in conn_instance and
  * handles the incoming messages */
 static void *receiver(void *arg)
 {
-	time_t last_reap = time(NULL);
 	cdata_t *cdata = (cdata_t *)arg;
 	struct epoll_event *event = ckzalloc(sizeof(struct epoll_event));
 	uint64_t serverfds, i;
@@ -1358,21 +1698,10 @@ static void *receiver(void *arg)
 
 	while (42) {
 		uint64_t edu64;
-		time_t now_t;
 
 		while (unlikely(!cdata->accept))
 			cksleep_ms(10);
 		ret = epoll_wait(epfd, event, 1, 1000);
-		/* The epoll timeout gives us a roughly once per second tick to
-		 * sweep idle sockets on without a dedicated thread. Rate limit
-		 * it since a busy pool returns from epoll_wait immediately. */
-		now_t = time(NULL);
-		if (now_t != last_reap) {
-			last_reap = now_t;
-			reap_idle_clients(cdata);
-			if (ckpool.redirector)
-				expire_redirector_shares(cdata);
-		}
 		if (unlikely(ret < 1)) {
 			if (unlikely(ret == -1)) {
 				LOGEMERG("FATAL: Failed to epoll_wait in receiver");
@@ -1758,20 +2087,22 @@ static void send_client(cdata_t *cdata, const int64_t id, char *buf)
 	/* Grab a reference to this client until the sender_send has
 	 * completed processing. Is this a passthrough subclient ? */
 	if ((pass_id = subclient(id))) {
-		int64_t client_id = id & 0xffffffffll;
-
 		/* Make sure the passthrough exists for passthrough subclients */
 		client = ref_client_by_id(cdata, pass_id);
 		if (unlikely(!client)) {
 			LOGINFO("Connector failed to find passthrough id %"PRId64" of client id %"PRId64" to send to",
-				pass_id, client_id);
-			/* Now see if the subclient exists */
-			client = ref_client_by_id(cdata, client_id);
-			if (client) {
-				invalidate_client(cdata, client, DR_OTHER, 0);
-				dec_instance_ref(cdata, client);
-			} else
-				stratifier_drop_id(id, DR_OTHER, 0);
+				pass_id, (int64_t)(id & 0xffffffffll));
+			/* The subclient went with it. Its low bits are the id
+			 * its passthrough gave it, which can belong to any
+			 * unrelated client here, so only drop the subclient.
+			 * The passthrough's own drop already gave its
+			 * subclients its reason, and it can't be looked up
+			 * once the passthrough is gone. DR_OTHER records
+			 * nothing over a reason already recorded. */
+			stratifier_drop_id(id, DR_OTHER, 0);
+#ifdef HAVE_SV2
+			sv2_strat_drop_client(id);
+#endif
 			free(buf);
 			return;
 		}
@@ -1867,8 +2198,17 @@ static void passthrough_client(cdata_t *cdata, client_instance_t *client)
 	yyjson_mut_doc *doc;
 
 	LOGINFO("Connector adding passthrough client %"PRId64, client->id);
+	ck_wlock(&cdata->lock);
 	client->passthrough = true;
-	doc = yyjson_mut_pack("{sb}", "result", true);
+	ck_wunlock(&cdata->lock);
+#ifdef HAVE_SV2
+	/* Tell new passthroughs we run the SV2 mining logic for their SV2
+	 * clients. Older passthroughs ignore the extra key. */
+	if (!ckpool.proxy)
+		doc = yyjson_mut_pack("{sbsb}", "result", true, "sv2", true);
+	else
+#endif
+		doc = yyjson_mut_pack("{sb}", "result", true);
 	send_client_yyjson(cdata, client->id, doc);
 	if (!ckpool.rmem_warn)
 		set_recvbufsize(client->fd, 1048576);
@@ -2082,6 +2422,17 @@ static void client_yymessage_processor(yyjson_mut_doc *doc)
 	root = yyjson_mut_doc_get_root(doc);
 	/* Extract the client id from the json message and remove its entry */
 	client_id = yyjson_mut_get_num(yyjson_mut_obj_get(root, "client_id"));
+#ifdef HAVE_SV2
+	if (sv2_passthrough()) {
+		const char *b64 = yyjson_mut_get_str(yyjson_mut_obj_get(root, "sv2"));
+
+		if (b64) {
+			passthrough_sv2_deliver(cdata, client_id, b64);
+			yyjson_mut_doc_free(doc);
+			return;
+		}
+	}
+#endif
 	yyjson_mut_obj_remove_key(root, "client_id");
 	/* Put client_id back in for a passthrough subclient, passing its
 	 * upstream client_id instead of the passthrough's. */
@@ -2470,6 +2821,11 @@ void *connector(void *arg)
 	}
 	cdata->cevents = create_ckmsgqs("cevent", &client_event_processor, threads);
 	create_pthread(&cdata->pth_receiver, receiver, cdata);
+	{
+		pthread_t pth;
+
+		create_pthread(&pth, housekeeper, cdata);
+	}
 	cdata->start_time = time(NULL);
 
 	ckpool.connector_ready = true;

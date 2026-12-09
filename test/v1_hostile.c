@@ -99,7 +99,7 @@ bool yyjson_mut_obj_get_double(double *store, yyjson_mut_val *val, const char *r
 
 #ifdef HAVE_SV2
 /* Reached only for virtual SV2 sessions; V1 frames never create one. */
-void sv2_strat_set_instance_diff(int64_t instance_id, double diff)
+double sv2_strat_set_instance_diff(int64_t instance_id, double diff)
 {
 	(void)instance_id; (void)diff;
 	abort();
@@ -704,8 +704,10 @@ static const submit_case_t submit_cases[] = {
 	{ "job id 40 hex digits, no workbase",
 	  "[" W ",\"ffffffffffffffffffffffffffffffffffffffff\",\"00000000\",\"5f5e1000\",\"00000000\"]",
 	  SE_NO_WORKBASE },
-	{ "ntime 20 hex digits, no workbase",
-	  "[" W ",\"1\",\"00000000\",\"ffffffffffffffffffff\",\"00000000\"]", SE_NO_WORKBASE },
+	{ "ntime 20 hex digits",
+	  "[" W ",\"1\",\"00000000\",\"ffffffffffffffffffff\",\"00000000\"]", SE_NO_NTIME },
+	{ "ntime 6 hex digits",
+	  "[" W ",\"1\",\"00000000\",\"5f5e10\",\"00000000\"]", SE_NO_NTIME },
 	{ "extra members are ignored, no workbase",
 	  "[" W ",\"1\",\"00000000\",\"5f5e1000\",\"00000000\",\"00000000\",1,2,3,4,5,6,7,8,9,10]",
 	  SE_NO_WORKBASE },

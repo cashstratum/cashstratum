@@ -18,6 +18,47 @@
 
 #include "../src/stratifier.c"
 
+/* The daemon defines this in ckpool.c, which this test does not link. */
+ckpool_t ckpool;
+
+/* The SV2 share path links add_submit(), which can announce a new difficulty
+ * through the message queue and the JSON encoder. No reject gets that far, so
+ * these stand-ins abort rather than pretend to send. */
+bool _ckmsgq_add(ckmsgq_t *ckmsgq, void *data, bool head, const char *file,
+		 const char *func, const int line)
+{
+	(void)ckmsgq; (void)data; (void)head; (void)file; (void)func; (void)line;
+	abort();
+}
+
+yyjson_mut_doc *_yyjson_mut_pack(const char *file, const char *func, const int line,
+				 const char *types, const char *fmt, ...)
+{
+	(void)file; (void)func; (void)line; (void)types; (void)fmt;
+	abort();
+}
+
+void yyjson_mut_doc_free(yyjson_mut_doc *doc)
+{
+	(void)doc;
+	abort();
+}
+
+bool unsafe_yyjson_val_pool_grow(yyjson_val_pool *pool, const yyjson_alc *alc,
+				 size_t count)
+{
+	(void)pool; (void)alc; (void)count;
+	abort();
+}
+
+#ifdef HAVE_SV2
+double sv2_strat_set_instance_diff(int64_t instance_id, double diff)
+{
+	(void)instance_id; (void)diff;
+	abort();
+}
+#endif
+
 static void test_client_rejects(void)
 {
 	stratum_instance_t client = {0}, other = {0}, highdiff = {0}, sv2 = {0};
@@ -211,6 +252,131 @@ static void test_best_diff_block_solve_guard(void)
 	assert(sdata.stats.best_diff == 120.0);
 }
 
+#ifdef HAVE_SV2
+static void test_queued_custom_tip(void)
+{
+	sdata_t sdata = {0};
+	workbase_t wb = {0};
+	int64_t queued_job = 100;
+
+	cklock_init(&sdata.workbase_lock);
+	sdata.current_workbase = &wb;
+	sdata.blockchange_id = wb.id = queued_job;
+	assert(sv2_custom_job_current(&sdata, queued_job));
+	/* A fee update while queued preserves validity. A new tip does not. */
+	wb.id++;
+	assert(sv2_custom_job_current(&sdata, queued_job));
+	sdata.blockchange_id = ++wb.id;
+	assert(!sv2_custom_job_current(&sdata, queued_job));
+	assert(sv2_custom_job_current(&sdata, wb.id));
+	assert(!sv2_custom_job_current(&sdata, 0));
+	assert(!sv2_custom_job_current(&sdata, wb.id + 1));
+	sdata.current_workbase = NULL;
+	assert(!sv2_custom_job_current(&sdata, wb.id));
+	cklock_destroy(&sdata.workbase_lock);
+}
+
+/* A custom job share from before the current tip is counted as a stale
+ * reject at its job difficulty, like every other SV2 reject. */
+static void test_sv2_stale_custom_reject(void)
+{
+	sdata_t sdata = {0}, *saved = ckpool.sdata;
+	workbase_t wb = {0};
+	worker_instance_t worker = {0};
+	user_instance_t user = {0};
+	stratum_instance_t client = {0};
+	unsigned char hash[32] = {0};
+	char errbuf[64];
+
+	cklock_init(&sdata.workbase_lock);
+	cklock_init(&sdata.instance_lock);
+	sdata.current_workbase = &wb;
+	sdata.blockchange_id = wb.id = 10;
+	client.id = 7;
+	client.authorised = true;
+	client.worker_instance = &worker;
+	client.user_instance = &user;
+	client.start_diff = 1024;
+	client.max_accepted_diff = 4096;
+	client.diff = 2048;
+	HASH_ADD_I64(sdata.stratum_instances, id, &client);
+	ckpool.sdata = &sdata;
+
+	assert(!stratifier_sv2_account_share(7, 9, hash, 1e9, 512, errbuf, sizeof(errbuf), NULL));
+	assert(!strcmp(errbuf, "stale-share"));
+	assert(worker.rstats.buckets[RB_STALE] == 1 && user.rstats.buckets[RB_STALE] == 1);
+	/* Credited at the job's difficulty, not the connection's current one */
+	assert(worker.rstats.rejected == 512 && user.rstats.rejected == 512);
+	assert(!client.ref && !worker.shares && !client.best_diff);
+
+	/* An unauthorised worker is rejected as that, stale or not */
+	client.authorised = false;
+	assert(!stratifier_sv2_account_share(7, 9, hash, 1e9, 512, errbuf, sizeof(errbuf), NULL));
+	assert(!strcmp(errbuf, "unauthorized-worker"));
+	assert(worker.rstats.buckets[RB_STALE] == 1 && worker.rstats.buckets[RB_WORKER] == 1);
+	assert(!client.ref);
+
+	HASH_DEL(sdata.stratum_instances, &client);
+	ckpool.sdata = saved;
+	cklock_destroy(&sdata.instance_lock);
+	cklock_destroy(&sdata.workbase_lock);
+}
+
+/* An SV2 channel in a solo pool never gets work paying the pool's own coinb2:
+ * not without a session, not for a session that has gone, and not for a user
+ * whose own coinb2 doesn't exist. A pool shares its coinb2 with everyone. */
+static void test_sv2_solo_coinb2(void)
+{
+	sdata_t sdata = {0}, *saved = ckpool.sdata;
+	uchar coinb1[4] = {1, 2, 3, 4}, coinb2[4] = {5, 6, 7, 8};
+	bool saved_solo = ckpool.btcsolo;
+	stratum_instance_t client = {0};
+	user_instance_t user = {0};
+	struct sv2_work_snap snap;
+	workbase_t wb = {0};
+
+	cklock_init(&sdata.workbase_lock);
+	cklock_init(&sdata.instance_lock);
+	wb.id = 10;
+	wb.coinb1bin = coinb1;
+	wb.coinb1len = sizeof(coinb1);
+	wb.coinb2bin = coinb2;
+	wb.coinb2len = sizeof(coinb2);
+	wb.enonce1varlen = 8;
+	wb.enonce2varlen = 8;
+	sdata.current_workbase = &wb;
+	client.id = 7;
+	client.user_instance = &user;
+	HASH_ADD_I64(sdata.stratum_instances, id, &client);
+	ckpool.sdata = &sdata;
+
+	/* Pool mode: the pool's coinb2 serves with or without a session */
+	ckpool.btcsolo = false;
+	assert(stratifier_sv2_snapshot_work(&snap, 0));
+	assert(snap.coinb2len == 4 && !memcmp(snap.coinb2, coinb2, 4));
+	assert(stratifier_sv2_snapshot_work(&snap, 7));
+	assert(snap.coinb2len == 4 && !memcmp(snap.coinb2, coinb2, 4));
+	assert(!stratifier_sv2_snapshot_work(&snap, 8));
+
+	ckpool.btcsolo = true;
+	/* No session */
+	assert(!stratifier_sv2_snapshot_work(&snap, 0));
+	/* A user without its own coinb2 for this workbase */
+	assert(!stratifier_sv2_snapshot_work(&snap, 7));
+	/* A session that has gone */
+	client.dropped = true;
+	assert(!stratifier_sv2_snapshot_work(&snap, 7));
+	assert(!stratifier_sv2_snapshot_work(&snap, 8));
+	assert(!wb.readcount);
+
+	HASH_DEL(sdata.stratum_instances, &client);
+	ckpool.btcsolo = saved_solo;
+	ckpool.sdata = saved;
+	cklock_destroy(&sdata.instance_lock);
+	cklock_destroy(&sdata.workbase_lock);
+}
+#endif
+
 int main(void)
 {
 	int64_t pending = 0, total = 0;
@@ -219,6 +385,12 @@ int main(void)
 	test_client_rejects();
 	test_entity_rejects();
 	test_best_diff_block_solve_guard();
+
+#ifdef HAVE_SV2
+	test_queued_custom_tip();
+	test_sv2_stale_custom_reject();
+	test_sv2_solo_coinb2();
+#endif
 	assert(add_reject_diff(100, 42) == 142);
 	assert(add_reject_diff(100, 42.5) == 142);
 	assert(add_reject_diff(100, 0) == 100);

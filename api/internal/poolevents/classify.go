@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"cashstratumapi/internal/poolfmt"
 )
 
 // ReasonWindow bounds how long a captured "SUBMIT BLOCK RETURNED" reason
@@ -75,7 +77,7 @@ func (c *Classifier) Classify(line string) (event any, ok bool) {
 		m := reSolvedConfirmed.FindStringSubmatch(line)
 		hStr, workername := m[1], m[2]
 		if hStr == "" {
-			hStr, workername = m[3], m[4]
+			hStr, workername = m[3], poolfmt.SolverName(m[4])
 		}
 		height, err := strconv.ParseInt(hStr, 10, 64)
 		if err != nil {

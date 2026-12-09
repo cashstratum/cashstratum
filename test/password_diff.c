@@ -68,7 +68,7 @@ bool unsafe_yyjson_val_pool_grow(yyjson_val_pool *pool, const yyjson_alc *alc,
 }
 
 #ifdef HAVE_SV2
-void sv2_strat_set_instance_diff(int64_t instance_id, double diff)
+double sv2_strat_set_instance_diff(int64_t instance_id, double diff)
 {
 	(void)instance_id; (void)diff;
 	abort();

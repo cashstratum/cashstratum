@@ -15,20 +15,26 @@ const TestnetPrefix = "bchtest"
 const base58Alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 
 // Encode builds the lower-case CashAddr string "prefix:payload" for an
-// address type and a 20-byte hash.
+// address type and its hash: 20 bytes for P2PKH or P2SH, or 32 bytes for
+// P2SH32.
 func Encode(prefix string, typ byte, hash []byte) (string, error) {
-	if len(hash) != hashLen {
-		return "", errors.New("cashaddr: hash must be 20 bytes")
-	}
 	if typ != TypeP2PKH && typ != TypeP2SH {
 		return "", errors.New("cashaddr: unsupported address type")
+	}
+	version := typ | size160
+	switch {
+	case len(hash) == hashLen:
+	case len(hash) == hash32Len && typ == TypeP2SH:
+		version = typ | size256
+	default:
+		return "", errors.New("cashaddr: hash must be 20 bytes, or 32 bytes for P2SH")
 	}
 	prefix = strings.ToLower(prefix)
 	if prefix == "" {
 		return "", errors.New("cashaddr: empty prefix")
 	}
-	raw := append([]byte{typ}, hash...)
-	data := make([]byte, 0, payloadVals)
+	raw := append([]byte{version}, hash...)
+	data := make([]byte, 0, payload32Vals)
 	acc, bits := 0, 0
 	for _, b := range raw {
 		acc = acc<<8 | int(b)

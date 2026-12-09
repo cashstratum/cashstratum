@@ -585,8 +585,7 @@ func TestCoinbaseTemplateProbesAsPoolAddress(t *testing.T) {
 		t.Errorf("authorised %v, want %v", got, want)
 	}
 	// The requester's own script still sits in output 0.
-	_, _, hash, _ := cashaddr.Decode(testAddr(0x41))
-	if resp.Outputs[0].Address != encodeLegacyAddress(hash) {
+	if resp.Outputs[0].Address != testAddr(0x41) {
 		t.Errorf("output 0 %+v does not pay the requester", resp.Outputs[0])
 	}
 }
@@ -668,9 +667,8 @@ func TestCoinbaseUnseenAddressAtCachedHeightNoProbe(t *testing.T) {
 		}
 	}
 	// Bare and worker-suffixed spellings splice too.
-	_, _, hash, _ := cashaddr.Decode(unseen)
 	for _, u := range []string{strings.TrimPrefix(unseen, "bitcoincash:"), unseen + ".rig1", unseen + "_rig2"} {
-		if code, resp := getCoinbase(t, u, &height); code != http.StatusOK || resp.Outputs[0].Address != encodeLegacyAddress(hash) {
+		if code, resp := getCoinbase(t, u, &height); code != http.StatusOK || resp.Outputs[0].Address != unseen {
 			t.Errorf("%s: %d %+v", u, code, resp)
 		}
 	}
@@ -1047,5 +1045,95 @@ func TestStratumHostFromEnvDefault(t *testing.T) {
 	t.Setenv("CKPOOL_STRATUM_HOST", "")
 	if got := stratumHostFromEnv(); got != DefaultStratumHost {
 		t.Errorf("unset = %q, want %q", got, DefaultStratumHost)
+	}
+}
+
+// A P2SH32 requester (OP_HASH256 <32> OP_EQUAL) is spliced into the template
+// like any other address, its output is named by its CashAddr, and the answer
+// matches a direct probe byte for byte.
+func TestCoinbaseSplicesP2SH32(t *testing.T) {
+	useIsolatedTemplateState(t)
+	newFakePool(t, notifyBeforeAuth)
+	height := 975663
+
+	hash := make([]byte, 32)
+	for i := range hash {
+		hash[i] = 0x5a ^ byte(i*11)
+	}
+	addr := encodeTestCashAddr("bitcoincash", 0x0b, hash)
+	wantScript := "23aa20" + hex.EncodeToString(hash) + "87" // length byte, then the script
+
+	for _, a := range []string{addr, strings.TrimPrefix(addr, "bitcoincash:"), strings.ToUpper(addr) + ".rig1"} {
+		prefix, typ, h, err := cashaddr.Decode(canonicalAuthUser(a))
+		if err != nil || prefix != cashaddrPrefix {
+			t.Fatalf("%s: does not take the template path: %q %v", a, prefix, err)
+		}
+		if s, err := cashaddr.OutputScript(typ, h); err != nil || len(s) != 35 {
+			t.Fatalf("%s: script %x %v", a, s, err)
+		}
+
+		probe := fetchCoinbaseFromStratum(a)
+		spliced := fetchCoinbaseProof(a, &height)
+		if probe.response.Error != "" || spliced.response.Error != "" {
+			t.Fatalf("errors: probe %q spliced %q", probe.response.Error, spliced.response.Error)
+		}
+		if !strings.Contains(spliced.response.CoinbaseHex, wantScript) {
+			t.Fatalf("%s: coinbase does not pay %s: %s", a, wantScript, spliced.response.CoinbaseHex)
+		}
+		out := spliced.response.Outputs[0]
+		if out.Address != addr || out.Type != "miner" {
+			t.Errorf("%s: output 0 %+v, want miner %s", a, out, addr)
+		}
+		spliced.response.Timestamp = probe.response.Timestamp
+		if !reflect.DeepEqual(probe, spliced) {
+			t.Errorf("%s:\nprobe   %+v\nspliced %+v", a, probe, spliced)
+		}
+	}
+}
+
+// Every standard payout script is named by its CashAddr on the pool's own
+// network (CASHSTRATUM_CASHADDR_PREFIX): P2PKH, P2SH and P2SH32 alike. A
+// mainnet legacy form would name a regtest or testnet output on the wrong
+// network, and P2SH32 has no legacy form at all.
+func TestParseCoinbaseOutputsNamesOutputsByCashAddr(t *testing.T) {
+	coinb1, en1, en2Size, _, _, _ := evidence04Parts(t)
+	sig := append([]byte{37}, []byte("/BlockSniper.ai/ AI Smart Solo Mining")...)
+	head := append(append([]byte(nil), sig...), 0xff, 0xff, 0xff, 0xff, 0x01)
+	head = append(head, 0x9b, 0xa2, 0x43, 0x12, 0, 0, 0, 0)
+
+	saved := cashaddrPrefix
+	t.Cleanup(func() { cashaddrPrefix = saved })
+
+	h20, _ := hex.DecodeString("76a04053bda0a88bda5177b86a15c3b29f559873")
+	h32, _ := hex.DecodeString("3173ef6623c6b48ffd1a3dcc0cc6489b0a07bb47a37f47cfef4fe69de825c060")
+	p2pkh, _ := cashaddr.OutputScript(cashaddr.TypeP2PKH, h20)
+	p2sh, _ := cashaddr.OutputScript(cashaddr.TypeP2SH, h20)
+	p2sh32, _ := cashaddr.OutputScript(cashaddr.TypeP2SH, h32)
+	for _, c := range []struct {
+		prefix string
+		script []byte
+		want   string
+	}{
+		// The CashAddr specification's legacy translation table pairs
+		// (1BpEi6DfDAUFd7GtittLSdBeYJvcoaVggu and 3CWFddi6m4ndiGyKqzYvsFYagqDLPVMTzC)
+		{"bitcoincash", p2pkh, "bitcoincash:qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6a"},
+		{"bitcoincash", p2sh, "bitcoincash:ppm2qsznhks23z7629mms6s4cwef74vcwvn0h829pq"},
+		// The specification's 32-byte payload as a mainnet P2SH32
+		{"bitcoincash", p2sh32, "bitcoincash:pvch8mmxy0rtfrlarg7ucrxxfzds5pamg73h7370aa87d80gyhqxqaw3dsfwg"},
+		// The same three hashes on a regtest pool
+		{"bchreg", p2pkh, "bchreg:qpm2qsznhks23z7629mms6s4cwef74vcwv6ycwvz78"},
+		{"bchreg", p2sh, "bchreg:ppm2qsznhks23z7629mms6s4cwef74vcwvdp9ptp96"},
+		{"bchreg", p2sh32, "bchreg:pvch8mmxy0rtfrlarg7ucrxxfzds5pamg73h7370aa87d80gyhqxqtrje0dvj"},
+	} {
+		cashaddrPrefix = c.prefix
+		coinb2 := append(append(append(append([]byte(nil), head...), byte(len(c.script))), c.script...), 0, 0, 0, 0)
+		tmpl, err := newCoinbaseTemplate(jobFromParts(coinb1, en1, en2Size, coinb2), c.prefix, time.Now())
+		if err != nil {
+			t.Fatalf("template: %v", err)
+		}
+		outputs, _ := parseCoinbaseOutputs(hex.EncodeToString(tmpl.assemble(c.script)))
+		if len(outputs) != 1 || outputs[0].Address != c.want {
+			t.Errorf("%s script %x: outputs %+v, want %s", c.prefix, c.script, outputs, c.want)
+		}
 	}
 }

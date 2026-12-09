@@ -14,10 +14,11 @@ import (
 	"cashstratumapi/internal/fixturegen"
 )
 
+// cashAddrRE matches a bare CashAddr of 42 characters, or 61 for a P2SH32.
 var (
 	escRE      = regexp.MustCompile("\x1b")
 	sgrRE      = regexp.MustCompile("\x1b\\[[0-9;:]*m")
-	cashAddrRE = regexp.MustCompile(`(?:bitcoincash:)?[qp][a-z0-9]{41}\b`)
+	cashAddrRE = regexp.MustCompile(`(?:bitcoincash:)?[qp](?:[a-z0-9]{60}|[a-z0-9]{41})\b`)
 	ipRE       = regexp.MustCompile(`\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b`)
 )
 

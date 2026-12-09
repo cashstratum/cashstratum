@@ -2,11 +2,28 @@ AM_CPPFLAGS = -I$(top_srcdir)/src -I$(top_builddir)
 LDADD = $(top_builddir)/src/libckpool.a
 
 check_PROGRAMS = sha256 cashaddr addrclassify cbfinal cbscriptsig merklebranch nodecompat reject_stats \
-	password_diff v1_hostile
+	password_diff v1_hostile base64 proxy_notify version_mask
 TESTS = sha256 cashaddr addrclassify cbfinal cbscriptsig merklebranch nodecompat reject_stats \
-	password_diff v1_hostile
+	password_diff v1_hostile base64 proxy_notify version_mask
+
+# A config test (-T) refuses an unsafe existing socket directory, as a real
+# start does, and creates nothing.
+dist_check_SCRIPTS = socket_dir.sh
+TESTS += socket_dir.sh
 
 sha256_SOURCES = sha256.c
+base64_SOURCES = base64.c
+
+# version_mask config parsing: short hex, case, and rejection of bad input.
+version_mask_SOURCES = version_mask.c
+
+# Upstream work: hex checks on notify and subscribe, and each upstream's
+# notify cap. proxy_notify.c includes src/generator.c; the yyjson sources are
+# linked in for the JSON it parses and builds.
+proxy_notify_SOURCES = proxy_notify.c $(top_srcdir)/src/yyjson.c $(top_srcdir)/src/yyjson_util.c
+proxy_notify_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/ipc/mining
+proxy_notify_CFLAGS = $(AM_CFLAGS) $(CFLAGS) -ffunction-sections -fdata-sections
+proxy_notify_LDFLAGS = -Wl,--gc-sections
 merklebranch_SOURCES = merklebranch.c
 
 # Rejected-difficulty accounting: the per-connection cap and saturating
@@ -61,9 +78,55 @@ nodecompat_SOURCES = nodecompat.c nodecompat_yyjson.c nodecompat_alloc.c
 if HAVE_SV2
 AM_CPPFLAGS += @SV2_CFLAGS@
 check_PROGRAMS += sv2_codec sv2_codec_fuzz sv2_authority_b58 sv2_noise_hs sv2_hs_limit \
-	sv2_idle sv2_tx sv2_cb sv2_bridge
+	sv2_idle sv2_tx sv2_cb sv2_bridge sv2_groups sv2_jd_retention sv2_proxy_jobs sv2_jdc_session \
+	sv2_merkle sv2_diff_floor sv2_session sv2_ext_negotiation sv2_ext_negotiation_jd
 TESTS += sv2_codec sv2_codec_fuzz sv2_authority_b58 sv2_noise_hs sv2_hs_limit sv2_idle \
-	sv2_tx sv2_cb sv2_bridge
+	sv2_tx sv2_cb sv2_bridge sv2_groups sv2_jd_retention sv2_proxy_jobs sv2_jdc_session \
+	sv2_merkle sv2_diff_floor sv2_session sv2_ext_negotiation sv2_ext_negotiation_jd
+# Channel difficulty floor: mindiff and the highdiff floor applied before the
+# downstream max_target on open, SetTarget and vardiff. sv2_diff_floor.c
+# includes src/sv2_strat.c; unrelated entry points are discarded when linking.
+sv2_diff_floor_SOURCES = sv2_diff_floor.c
+sv2_diff_floor_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/ipc/mining
+sv2_diff_floor_CFLAGS = $(AM_CFLAGS) $(CFLAGS) -ffunction-sections -fdata-sections
+sv2_diff_floor_LDFLAGS = -Wl,--gc-sections
+sv2_diff_floor_LDADD = $(top_builddir)/src/libckpool.a @SV2_LIBS@
+# RequestExtensions through the Mining and JD frame dispatch: one source,
+# built once per server.
+sv2_ext_negotiation_SOURCES = sv2_ext_negotiation.c
+sv2_ext_negotiation_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/ipc/mining
+sv2_ext_negotiation_CFLAGS = $(AM_CFLAGS) $(CFLAGS) -ffunction-sections -fdata-sections
+sv2_ext_negotiation_LDFLAGS = -Wl,--gc-sections
+sv2_ext_negotiation_LDADD = $(top_builddir)/src/libckpool.a @SV2_LIBS@
+sv2_ext_negotiation_jd_SOURCES = sv2_ext_negotiation.c
+sv2_ext_negotiation_jd_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/ipc/mining -DEXT_NEG_JD
+sv2_ext_negotiation_jd_CFLAGS = $(AM_CFLAGS) $(CFLAGS) -ffunction-sections -fdata-sections
+sv2_ext_negotiation_jd_LDFLAGS = -Wl,--gc-sections
+sv2_ext_negotiation_jd_LDADD = $(top_builddir)/src/libckpool.a @SV2_LIBS@
+# Standard channel merkle root against a reference built in the test.
+# sv2_merkle.c includes src/stratifier.c, as reject_stats does, and hashes its
+# reference with libsodium rather than the daemon's own SHA-256.
+sv2_merkle_SOURCES = sv2_merkle.c
+sv2_merkle_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/ipc/mining
+sv2_merkle_CFLAGS = $(AM_CFLAGS) $(CFLAGS) -ffunction-sections -fdata-sections
+sv2_merkle_LDFLAGS = -Wl,--gc-sections
+sv2_merkle_LDADD = $(top_builddir)/src/libckpool.a @SV2_LIBS@
+# SV2 session teardown: the connector's drop reason on the session's Dropped
+# line and worker disconnect stats. sv2_session.c includes src/stratifier.c,
+# as reject_stats does.
+sv2_session_SOURCES = sv2_session.c
+sv2_session_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/ipc/mining
+sv2_session_CFLAGS = $(AM_CFLAGS) $(CFLAGS) -ffunction-sections -fdata-sections
+sv2_session_LDFLAGS = -Wl,--gc-sections
+sv2_session_LDADD = $(top_builddir)/src/libckpool.a @SV2_LIBS@
+# Include JDS internals to check retained snapshots without node/IPC workers.
+sv2_jd_retention_SOURCES = sv2_jd_retention.c
+sv2_jd_retention_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/ipc/mining
+sv2_jd_retention_CFLAGS = $(AM_CFLAGS) $(CFLAGS) -ffunction-sections -fdata-sections
+sv2_jd_retention_LDFLAGS = -Wl,--gc-sections
+sv2_jd_retention_LDADD = $(top_builddir)/src/libckpool.a @SV2_LIBS@
+sv2_groups_SOURCES = sv2_groups.c
+sv2_groups_CPPFLAGS = $(AM_CPPFLAGS)
 # Codec is in libckpool.a — do not list src/sv2_codec.c here (same object
 # basename "sv2_codec.o" made test/.deps and src/.deps collide).
 sv2_codec_SOURCES = sv2_codec.c
@@ -106,6 +169,13 @@ sv2_interop_responder_SOURCES = sv2_interop_responder.c \
 	$(top_srcdir)/src/sv2_noise.c
 sv2_interop_responder_LDADD = $(top_builddir)/src/libckpool.a @SV2_LIBS@
 sv2_interop_responder_CPPFLAGS = $(AM_CPPFLAGS) -DHAVE_SV2
+# Standard channel mining client for testing/sv2-regtest-e2e.sh, which builds
+# it on demand. It needs a running daemon, so it is never listed in TESTS.
+check_PROGRAMS += sv2_miner
+sv2_miner_SOURCES = sv2_miner.c \
+	$(top_srcdir)/src/sv2_noise.c
+sv2_miner_LDADD = $(top_builddir)/src/libckpool.a @SV2_LIBS@
+sv2_miner_CPPFLAGS = $(AM_CPPFLAGS) -DHAVE_SV2
 endif
 
 # Stratum V2 interoperability test (./configure --enable-sv2-interop). The
@@ -136,3 +206,18 @@ EXTRA_DIST = $(top_srcdir)/testing/sv2-interop/sv2_interop.sh \
 
 clean-local:
 	rm -rf sv2-interop-target
+
+if HAVE_SV2
+sv2_proxy_jobs_SOURCES = sv2_proxy_jobs.c
+sv2_proxy_jobs_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/ipc/mining
+sv2_proxy_jobs_CFLAGS = $(AM_CFLAGS) $(CFLAGS) -ffunction-sections -fdata-sections
+sv2_proxy_jobs_LDFLAGS = -Wl,--gc-sections
+endif
+
+if HAVE_SV2
+sv2_jdc_session_SOURCES = sv2_jdc_session.c $(top_srcdir)/src/sv2_noise.c
+sv2_jdc_session_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/ipc/mining
+sv2_jdc_session_CFLAGS = $(AM_CFLAGS) $(CFLAGS) -ffunction-sections -fdata-sections
+sv2_jdc_session_LDFLAGS = -Wl,--gc-sections
+sv2_jdc_session_LDADD = $(top_builddir)/src/libckpool.a @SV2_LIBS@
+endif

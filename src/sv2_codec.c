@@ -119,6 +119,9 @@ bool sv2_read_str0_255(const uint8_t **p, const uint8_t *end, char *out, size_t 
 		return false;
 	if ((size_t)n + 1 > outsz)
 		return false;
+	/* Or it would be read as a shorter string than the one sent */
+	if (n && memchr(*p, '\0', n))
+		return false;
 	memcpy(out, *p, n);
 	out[n] = '\0';
 	*p += n;
@@ -540,6 +543,19 @@ bool sv2_encode_update_channel_error(uint8_t *buf, size_t bufsz, size_t *outlen,
 		return false;
 	sv2_write_u32(&p, m->channel_id);
 	sv2_write_str0_255(&p, m->error_code);
+	return finish_encode(buf, p, bufsz, outlen);
+}
+
+bool sv2_encode_close_channel(uint8_t *buf, size_t bufsz, size_t *outlen,
+			      const struct sv2_close_channel *m)
+{
+	uint8_t *p = buf;
+	size_t need = 4 + 1 + strlen(m->reason_code);
+
+	if (bufsz < need)
+		return false;
+	sv2_write_u32(&p, m->channel_id);
+	sv2_write_str0_255(&p, m->reason_code);
 	return finish_encode(buf, p, bufsz, outlen);
 }
 

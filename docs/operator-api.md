@@ -577,8 +577,8 @@ curl -H "$AUTH" "$POOL/coinbase?user=anonymous"
   "coinbase_hex": "0100000001…00000000",
   "coinbase_message": "",
   "outputs": [
-    { "value": 309779438, "value_bch": "3.09779438", "address": "1AGQ…7cS", "type": "miner" },
-    { "value": 3129085,   "value_bch": "0.03129085", "address": "1AGQ…7cS", "type": "pool_fee" }
+    { "value": 309779438, "value_bch": "3.09779438", "address": "bitcoincash:qpm2…6a", "type": "miner" },
+    { "value": 3129085,   "value_bch": "0.03129085", "address": "bitcoincash:qpm2…6a", "type": "pool_fee" }
   ],
   "total_value": 312908523,
   "total_value_bch": "3.12908523",
@@ -588,7 +588,9 @@ curl -H "$AUTH" "$POOL/coinbase?user=anonymous"
 }
 ```
 
-Addresses come back in **legacy Base58** — convert them for CashAddr display.
+P2PKH, P2SH and P2SH32 outputs come back as a prefixed, lowercase CashAddr on the pool's network
+(`CASHSTRATUM_CASHADDR_PREFIX`, below), so a regtest pool reports `bchreg:` addresses. Any other
+script has an empty `address`.
 
 `CASHSTRATUM_CASHADDR_PREFIX` sets the CashAddr network prefix (no trailing `:`) that the probe
 prepends to a bare CashAddr username, so it authorises under the spelling the pool already knows

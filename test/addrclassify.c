@@ -355,8 +355,11 @@ static const pair_t PAIRS[] = {
 int main(void)
 {
 	size_t i;
-	uint8_t expect_hash160[20], got_hash160[20], version;
-	uint8_t expect_script[25], got_script[25];
+	/* got_hash160 and the script buffers are sized for the largest hash
+	 * and script the classifier may write (P2SH32) */
+	uint8_t expect_hash160[20], got_hash160[CASHADDR_HASH_MAX], version;
+	uint8_t expect_script[BCH_ADDR_SCRIPT_MAX], got_script[BCH_ADDR_SCRIPT_MAX];
+	size_t got_hlen = 0;
 	int expect_len, got_len;
 	char desc[320];
 	char buf[128];
@@ -377,7 +380,7 @@ int main(void)
 
 		/* prefixed cashaddr */
 		memset(got_hash160, 0, sizeof(got_hash160));
-		type = bch_classify_address(v->cashaddr, "bitcoincash", got_hash160);
+		type = bch_classify_address(v->cashaddr, "bitcoincash", got_hash160, &got_hlen);
 		snprintf(desc, sizeof(desc), "prefixed cashaddr classifies P2PKH and matches: %s", v->cashaddr);
 		check(type == BCH_ADDR_CASHADDR_P2PKH && !memcmp(got_hash160, expect_hash160, 20), desc);
 
@@ -397,7 +400,7 @@ int main(void)
 			const char *sep = strchr(v->cashaddr, ':');
 
 			memset(got_hash160, 0, sizeof(got_hash160));
-			type = bch_classify_address(sep + 1, "bitcoincash", got_hash160);
+			type = bch_classify_address(sep + 1, "bitcoincash", got_hash160, &got_hlen);
 			snprintf(desc, sizeof(desc), "bare cashaddr classifies P2PKH and matches: %s", sep + 1);
 			check(type == BCH_ADDR_CASHADDR_P2PKH && !memcmp(got_hash160, expect_hash160, 20), desc);
 		}
@@ -408,7 +411,7 @@ int main(void)
 			buf[sizeof(buf) - 1] = '\0';
 			to_upper_str(buf);
 			memset(got_hash160, 0, sizeof(got_hash160));
-			type = bch_classify_address(buf, "bitcoincash", got_hash160);
+			type = bch_classify_address(buf, "bitcoincash", got_hash160, &got_hlen);
 			snprintf(desc, sizeof(desc), "uppercase prefixed cashaddr classifies P2PKH and matches: %s", buf);
 			check(type == BCH_ADDR_CASHADDR_P2PKH && !memcmp(got_hash160, expect_hash160, 20), desc);
 		}
@@ -418,7 +421,7 @@ int main(void)
 			strncpy(buf, v->cashaddr, sizeof(buf) - 1);
 			buf[sizeof(buf) - 1] = '\0';
 			flip_char_at(buf, strlen(buf) - 5); /* somewhere in the payload */
-			type = bch_classify_address(buf, "bitcoincash", got_hash160);
+			type = bch_classify_address(buf, "bitcoincash", got_hash160, &got_hlen);
 			snprintf(desc, sizeof(desc), "typo'd prefixed cashaddr rejected: %s", buf);
 			check(type == BCH_ADDR_INVALID, desc);
 			check(bch_address_to_script((char *)got_script, buf, "bitcoincash") == 0, "typo'd cashaddr yields zero-length script");
@@ -431,14 +434,14 @@ int main(void)
 			strncpy(buf, sep + 1, sizeof(buf) - 1);
 			buf[sizeof(buf) - 1] = '\0';
 			flip_char_at(buf, 2);
-			type = bch_classify_address(buf, "bitcoincash", got_hash160);
+			type = bch_classify_address(buf, "bitcoincash", got_hash160, &got_hlen);
 			snprintf(desc, sizeof(desc), "typo'd bare cashaddr rejected: %s", buf);
 			check(type == BCH_ADDR_INVALID, desc);
 		}
 
 		/* legacy address itself */
 		memset(got_hash160, 0, sizeof(got_hash160));
-		type = bch_classify_address(v->legacy, "bitcoincash", got_hash160);
+		type = bch_classify_address(v->legacy, "bitcoincash", got_hash160, &got_hlen);
 		snprintf(desc, sizeof(desc), "legacy address classifies P2PKH and matches: %s", v->legacy);
 		check(type == BCH_ADDR_LEGACY_P2PKH && !memcmp(got_hash160, expect_hash160, 20), desc);
 
@@ -457,7 +460,7 @@ int main(void)
 			strncpy(buf, v->legacy, sizeof(buf) - 1);
 			buf[sizeof(buf) - 1] = '\0';
 			flip_b58_char_at(buf, strlen(buf) - 2);
-			type = bch_classify_address(buf, "bitcoincash", got_hash160);
+			type = bch_classify_address(buf, "bitcoincash", got_hash160, &got_hlen);
 			snprintf(desc, sizeof(desc), "typo'd legacy address rejected: %s", buf);
 			check(type == BCH_ADDR_INVALID, desc);
 			check(address_to_txn(buf, buf, false, false) == 0, "typo'd legacy address yields zero-length script via address_to_txn");
@@ -475,7 +478,7 @@ int main(void)
 		} else {
 			expect_len = hash160_to_p2sh_script(expect_script, expect_hash160);
 
-			type = bch_classify_address(p2sh_addr, "bitcoincash", got_hash160);
+			type = bch_classify_address(p2sh_addr, "bitcoincash", got_hash160, &got_hlen);
 			check(type == BCH_ADDR_LEGACY_P2SH && !memcmp(got_hash160, expect_hash160, 20),
 			      "mainnet legacy P2SH classifies correctly and matches hash160");
 
@@ -486,7 +489,7 @@ int main(void)
 			strncpy(buf, p2sh_addr, sizeof(buf) - 1);
 			buf[sizeof(buf) - 1] = '\0';
 			flip_b58_char_at(buf, strlen(buf) - 2);
-			type = bch_classify_address(buf, "bitcoincash", got_hash160);
+			type = bch_classify_address(buf, "bitcoincash", got_hash160, &got_hlen);
 			snprintf(desc, sizeof(desc), "typo'd legacy P2SH address rejected: %s", buf);
 			check(type == BCH_ADDR_INVALID, desc);
 		}
@@ -504,7 +507,7 @@ int main(void)
 		} else {
 			expect_len = hash160_to_p2sh_script(expect_script, expect_hash160);
 
-			type = bch_classify_address(p2sh_cashaddr, "bitcoincash", got_hash160);
+			type = bch_classify_address(p2sh_cashaddr, "bitcoincash", got_hash160, &got_hlen);
 			snprintf(desc, sizeof(desc), "synthesized mainnet P2SH cashaddr classifies correctly: %s", p2sh_cashaddr);
 			check(type == BCH_ADDR_CASHADDR_P2SH && !memcmp(got_hash160, expect_hash160, 20), desc);
 
@@ -513,7 +516,7 @@ int main(void)
 			      "synthesized mainnet P2SH cashaddr script matches hash160-derived script");
 
 			flip_char_at(p2sh_cashaddr, strlen(p2sh_cashaddr) - 3);
-			type = bch_classify_address(p2sh_cashaddr, "bitcoincash", got_hash160);
+			type = bch_classify_address(p2sh_cashaddr, "bitcoincash", got_hash160, &got_hlen);
 			snprintf(desc, sizeof(desc), "typo'd P2SH cashaddr rejected: %s", p2sh_cashaddr);
 			check(type == BCH_ADDR_INVALID, desc);
 		}
@@ -535,11 +538,11 @@ int main(void)
 
 			/* Wrong network: classified against mainnet must fail
 			 * (version byte 0x6f is not a mainnet P2PKH/P2SH byte) */
-			type = bch_classify_address(tn_p2pkh, "bitcoincash", got_hash160);
+			type = bch_classify_address(tn_p2pkh, "bitcoincash", got_hash160, &got_hlen);
 			check(type == BCH_ADDR_INVALID, "testnet legacy P2PKH rejected under bitcoincash prefix");
 
 			/* Right network: bchtest */
-			type = bch_classify_address(tn_p2pkh, "bchtest", got_hash160);
+			type = bch_classify_address(tn_p2pkh, "bchtest", got_hash160, &got_hlen);
 			check(type == BCH_ADDR_LEGACY_P2PKH && !memcmp(got_hash160, expect_hash160, 20),
 			      "testnet legacy P2PKH classifies correctly under bchtest prefix");
 			got_len = bch_address_to_script((char *)got_script, tn_p2pkh, "bchtest");
@@ -547,7 +550,7 @@ int main(void)
 			      "testnet legacy P2PKH script matches hash160-derived script");
 
 			/* regtest shares the same non-mainnet version bytes */
-			type = bch_classify_address(tn_p2pkh, "bchreg", got_hash160);
+			type = bch_classify_address(tn_p2pkh, "bchreg", got_hash160, &got_hlen);
 			check(type == BCH_ADDR_LEGACY_P2PKH && !memcmp(got_hash160, expect_hash160, 20),
 			      "testnet legacy P2PKH also classifies correctly under bchreg prefix");
 		}
@@ -557,10 +560,10 @@ int main(void)
 		} else {
 			expect_len = hash160_to_p2sh_script(expect_script, expect_hash160);
 
-			type = bch_classify_address(tn_p2sh, "bitcoincash", got_hash160);
+			type = bch_classify_address(tn_p2sh, "bitcoincash", got_hash160, &got_hlen);
 			check(type == BCH_ADDR_INVALID, "testnet legacy P2SH rejected under bitcoincash prefix");
 
-			type = bch_classify_address(tn_p2sh, "bchtest", got_hash160);
+			type = bch_classify_address(tn_p2sh, "bchtest", got_hash160, &got_hlen);
 			check(type == BCH_ADDR_LEGACY_P2SH && !memcmp(got_hash160, expect_hash160, 20),
 			      "testnet legacy P2SH classifies correctly under bchtest prefix");
 			got_len = bch_address_to_script((char *)got_script, tn_p2sh, "bchtest");
@@ -581,19 +584,19 @@ int main(void)
 			   !synth_cashaddr(bchreg_addr, sizeof(bchreg_addr), "bchreg", 0x00, expect_hash160)) {
 			check(false, "internal error: failed to synthesize bchtest/bchreg cashaddr");
 		} else {
-			type = bch_classify_address(bchtest_addr, "bitcoincash", got_hash160);
+			type = bch_classify_address(bchtest_addr, "bitcoincash", got_hash160, &got_hlen);
 			snprintf(desc, sizeof(desc), "bchtest cashaddr rejected against bitcoincash prefix: %s", bchtest_addr);
 			check(type == BCH_ADDR_INVALID, desc);
 
-			type = bch_classify_address(bchtest_addr, "bchtest", got_hash160);
+			type = bch_classify_address(bchtest_addr, "bchtest", got_hash160, &got_hlen);
 			snprintf(desc, sizeof(desc), "bchtest cashaddr accepted against bchtest prefix: %s", bchtest_addr);
 			check(type == BCH_ADDR_CASHADDR_P2PKH && !memcmp(got_hash160, expect_hash160, 20), desc);
 
-			type = bch_classify_address(bchreg_addr, "bitcoincash", got_hash160);
+			type = bch_classify_address(bchreg_addr, "bitcoincash", got_hash160, &got_hlen);
 			snprintf(desc, sizeof(desc), "bchreg cashaddr rejected against bitcoincash prefix: %s", bchreg_addr);
 			check(type == BCH_ADDR_INVALID, desc);
 
-			type = bch_classify_address(bchreg_addr, "bchreg", got_hash160);
+			type = bch_classify_address(bchreg_addr, "bchreg", got_hash160, &got_hlen);
 			snprintf(desc, sizeof(desc), "bchreg cashaddr accepted against bchreg prefix: %s", bchreg_addr);
 			check(type == BCH_ADDR_CASHADDR_P2PKH && !memcmp(got_hash160, expect_hash160, 20), desc);
 		}
@@ -618,17 +621,129 @@ int main(void)
 		bch_set_cashaddr_prefix("bitcoincash"); /* restore for remaining tests */
 	}
 
+	/* ---- P2SH32: a 32-byte P2SH CashAddr pays OP_HASH256 <32> OP_EQUAL ----
+	 *
+	 * The addresses carry the CashAddr specification's 32-byte test payload
+	 * (3173ef66...c060) as type P2SH; the bchtest one is the spec's own row,
+	 * the mainnet and regtest ones are that payload re-encoded under their
+	 * prefix by an independent reference encoder. The expected script is
+	 * written out byte for byte rather than built by the code under test. */
+	{
+		static const uint8_t P2SH32_SCRIPT[35] = {
+			0xaa, 0x20,
+			0x31, 0x73, 0xef, 0x66, 0x23, 0xc6, 0xb4, 0x8f,
+			0xfd, 0x1a, 0x3d, 0xcc, 0x0c, 0xc6, 0x48, 0x9b,
+			0x0a, 0x07, 0xbb, 0x47, 0xa3, 0x7f, 0x47, 0xcf,
+			0xef, 0x4f, 0xe6, 0x9d, 0xe8, 0x25, 0xc0, 0x60,
+			0x87,
+		};
+		static const struct {
+			const char *addr;
+			const char *prefix;
+		} P2SH32[] = {
+			{ "bitcoincash:pvch8mmxy0rtfrlarg7ucrxxfzds5pamg73h7370aa87d80gyhqxqaw3dsfwg", "bitcoincash" },
+			{ "pvch8mmxy0rtfrlarg7ucrxxfzds5pamg73h7370aa87d80gyhqxqaw3dsfwg", "bitcoincash" },
+			{ "BITCOINCASH:PVCH8MMXY0RTFRLARG7UCRXXFZDS5PAMG73H7370AA87D80GYHQXQAW3DSFWG", "bitcoincash" },
+			{ "PVCH8MMXY0RTFRLARG7UCRXXFZDS5PAMG73H7370AA87D80GYHQXQAW3DSFWG", "bitcoincash" },
+			{ "bchtest:pvch8mmxy0rtfrlarg7ucrxxfzds5pamg73h7370aa87d80gyhqxq7fqng6m6", "bchtest" },
+			{ "pvch8mmxy0rtfrlarg7ucrxxfzds5pamg73h7370aa87d80gyhqxq7fqng6m6", "bchtest" },
+			{ "bchreg:pvch8mmxy0rtfrlarg7ucrxxfzds5pamg73h7370aa87d80gyhqxqtrje0dvj", "bchreg" },
+			{ "pvch8mmxy0rtfrlarg7ucrxxfzds5pamg73h7370aa87d80gyhqxqtrje0dvj", "bchreg" },
+		};
+		size_t n;
+
+		for (n = 0; n < sizeof(P2SH32) / sizeof(P2SH32[0]); ++n) {
+			const char *a = P2SH32[n].addr;
+
+			snprintf(desc, sizeof(desc), "P2SH32 %s is cashaddr-shaped", a);
+			check(bch_addr_is_cashaddr_shaped(a), desc);
+
+			memset(got_hash160, 0, sizeof(got_hash160));
+			got_hlen = 0;
+			type = bch_classify_address(a, P2SH32[n].prefix, got_hash160, &got_hlen);
+			snprintf(desc, sizeof(desc), "P2SH32 %s classifies as CASHADDR_P2SH32 with its 32 byte hash", a);
+			check(type == BCH_ADDR_CASHADDR_P2SH32 && got_hlen == 32 &&
+			      !memcmp(got_hash160, P2SH32_SCRIPT + 2, 32), desc);
+
+			memset(got_script, 0, sizeof(got_script));
+			got_len = bch_address_to_script((char *)got_script, a, P2SH32[n].prefix);
+			snprintf(desc, sizeof(desc), "P2SH32 %s pays exactly aa20<hash>87 (35 bytes)", a);
+			check(got_len == 35 && !memcmp(got_script, P2SH32_SCRIPT, 35), desc);
+
+			/* address_to_txn(), the path every payout takes, under the
+			 * matching active prefix */
+			bch_set_cashaddr_prefix(P2SH32[n].prefix);
+			memset(buf, 0, sizeof(buf));
+			got_len = address_to_txn(buf, a, false, false);
+			snprintf(desc, sizeof(desc), "address_to_txn() pays %s the 35 byte P2SH32 script", a);
+			check(got_len == 35 && !memcmp(buf, P2SH32_SCRIPT, 35), desc);
+			bch_set_cashaddr_prefix("bitcoincash");
+		}
+
+		/* Wrong network: refused, never read as another kind */
+		type = bch_classify_address(P2SH32[0].addr, "bchreg", got_hash160, &got_hlen);
+		check(type == BCH_ADDR_INVALID, "mainnet P2SH32 rejected under bchreg");
+		type = bch_classify_address(P2SH32[7].addr, "bitcoincash", got_hash160, &got_hlen);
+		check(type == BCH_ADDR_INVALID, "bare regtest P2SH32 rejected under bitcoincash");
+
+		/* A 32-byte P2PKH (spec size-256 type-0 vector) is refused, bare
+		 * and prefixed, and builds no script */
+		type = bch_classify_address("bitcoincash:qvch8mmxy0rtfrlarg7ucrxxfzds5pamg73h7370aa87d80gyhqxq5nlegake",
+					    "bitcoincash", got_hash160, &got_hlen);
+		check(type == BCH_ADDR_INVALID && got_hlen == 0, "32 byte P2PKH rejected (prefixed)");
+		type = bch_classify_address("qvch8mmxy0rtfrlarg7ucrxxfzds5pamg73h7370aa87d80gyhqxq5nlegake",
+					    "bitcoincash", got_hash160, &got_hlen);
+		check(type == BCH_ADDR_INVALID, "32 byte P2PKH rejected (bare)");
+		check(bch_address_to_script((char *)got_script,
+					    "qvch8mmxy0rtfrlarg7ucrxxfzds5pamg73h7370aa87d80gyhqxq5nlegake",
+					    "bitcoincash") == 0, "32 byte P2PKH builds no script");
+
+		/* A typo'd bare P2SH32 is refused and not handed to the legacy
+		 * decoder as something else */
+		snprintf(buf, sizeof(buf), "%s", P2SH32[1].addr);
+		flip_char_at(buf, 10);
+		check(bch_classify_address(buf, "bitcoincash", got_hash160, &got_hlen) == BCH_ADDR_INVALID &&
+		      bch_address_to_script((char *)got_script, buf, "bitcoincash") == 0,
+		      "typo'd bare P2SH32 rejected with a zero-length script");
+
+		/* Shape: only 42 and 61 character bare strings are cashaddr-shaped */
+		check(!bch_addr_is_cashaddr_shaped("pvch8mmxy0rtfrlarg7ucrxxfzds5pamg73h7370aa87d80gyhqxqaw3dsfw"),
+		      "60 character bare string is not cashaddr-shaped");
+		check(!bch_addr_is_cashaddr_shaped("pvch8mmxy0rtfrlarg7ucrxxfzds5pamg73h7370aa87d80gyhqxqaw3dsfwgq"),
+		      "62 character bare string is not cashaddr-shaped");
+
+		/* The reverse direction: the script renders back as the address */
+		{
+			char addr[128];
+
+			check(txn_to_address(addr, sizeof(addr), P2SH32_SCRIPT, 35,
+					     "bchreg:pvch8mmxy0rtfrlarg7ucrxxfzds5pamg73h7370aa87d80gyhqxqtrje0dvj") &&
+			      !strcmp(addr, "bchreg:pvch8mmxy0rtfrlarg7ucrxxfzds5pamg73h7370aa87d80gyhqxqtrje0dvj"),
+			      "txn_to_address() renders a P2SH32 script on the prefixed ref's network");
+			check(txn_to_address(addr, sizeof(addr), P2SH32_SCRIPT, 35,
+					     "pvch8mmxy0rtfrlarg7ucrxxfzds5pamg73h7370aa87d80gyhqxq7fqng6m6") &&
+			      !strcmp(addr, "bchtest:pvch8mmxy0rtfrlarg7ucrxxfzds5pamg73h7370aa87d80gyhqxq7fqng6m6"),
+			      "txn_to_address() renders a P2SH32 script on a bare ref's network");
+			bch_set_cashaddr_prefix("bitcoincash");
+			check(txn_to_address(addr, sizeof(addr), P2SH32_SCRIPT, 35, "rig01") &&
+			      !strcmp(addr, "bitcoincash:pvch8mmxy0rtfrlarg7ucrxxfzds5pamg73h7370aa87d80gyhqxqaw3dsfwg"),
+			      "txn_to_address() renders a P2SH32 script on the active network for a non-address ref");
+			check(!txn_to_address(addr, 40, P2SH32_SCRIPT, 35, "rig01"),
+			      "txn_to_address() refuses a buffer too small for the address");
+		}
+	}
+
 	/* ---- garbage / edge cases ---- */
-	check(bch_classify_address(NULL, "bitcoincash", got_hash160) == BCH_ADDR_INVALID, "NULL address rejected without crashing");
-	check(bch_classify_address("", "bitcoincash", got_hash160) == BCH_ADDR_INVALID, "empty string rejected");
-	check(bch_classify_address("rig01", "bitcoincash", got_hash160) == BCH_ADDR_INVALID, "'rig01' rejected");
-	check(bch_classify_address("dogecoin:qqqupxkkrjew738czfzpz5e33sej6wm9zqdquq0aze", "bitcoincash", got_hash160) == BCH_ADDR_INVALID,
+	check(bch_classify_address(NULL, "bitcoincash", got_hash160, &got_hlen) == BCH_ADDR_INVALID, "NULL address rejected without crashing");
+	check(bch_classify_address("", "bitcoincash", got_hash160, &got_hlen) == BCH_ADDR_INVALID, "empty string rejected");
+	check(bch_classify_address("rig01", "bitcoincash", got_hash160, &got_hlen) == BCH_ADDR_INVALID, "'rig01' rejected");
+	check(bch_classify_address("dogecoin:qqqupxkkrjew738czfzpz5e33sej6wm9zqdquq0aze", "bitcoincash", got_hash160, &got_hlen) == BCH_ADDR_INVALID,
 	      "unknown-network-prefixed string rejected");
 	check(bch_classify_address(
 		"111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111",
-		"bitcoincash", got_hash160) == BCH_ADDR_INVALID,
+		"bitcoincash", got_hash160, &got_hlen) == BCH_ADDR_INVALID,
 	      "overlong (>100 char) garbage string rejected (base58 length cap)");
-	check(bch_classify_address("BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB", "bitcoincash", got_hash160) == BCH_ADDR_INVALID,
+	check(bch_classify_address("BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB", "bitcoincash", got_hash160, &got_hlen) == BCH_ADDR_INVALID,
 	      "42-char garbage with a char outside the cashaddr charset ('b') rejected");
 	check(bch_address_to_script((char *)got_script, "garbage", "bitcoincash") == 0, "bch_address_to_script() returns 0 for garbage input");
 	check(address_to_txn(buf, "garbage", false, false) == 0, "address_to_txn() returns 0 for garbage input");
@@ -642,7 +757,7 @@ int main(void)
 		size_t n;
 
 		for (n = 0; n < sizeof(PRODUCTION_ADDRS) / sizeof(PRODUCTION_ADDRS[0]); ++n) {
-			type = bch_classify_address(PRODUCTION_ADDRS[n], "bitcoincash", got_hash160);
+			type = bch_classify_address(PRODUCTION_ADDRS[n], "bitcoincash", got_hash160, &got_hlen);
 			snprintf(desc, sizeof(desc), "production address classifies as P2PKH: %s", PRODUCTION_ADDRS[n]);
 			check(type == BCH_ADDR_CASHADDR_P2PKH, desc);
 		}

@@ -54,7 +54,7 @@ bool sv2_jdc_configured(void)
 	if (!ckpool.proxy || !ckpool.proxyjds)
 		return false;
 	for (i = 0; i < ckpool.proxies; i++) {
-		if (ckpool.proxyjds[i])
+		if (proxy_jds(i))
 			return true;
 	}
 	return false;
@@ -66,6 +66,8 @@ bool sv2_jdc_configured(void)
  * that field belongs to the pool-mode stratifier path and proxy mode never
  * starts it. */
 static mining_ipc_service *jdc_svc;
+/* Held using jdc_svc, as sv2_jdc_stop() may free it */
+static mutex_t jdc_svc_lock;
 static ckmsgq_t *jdc_buildq;
 /* Published by the tip thread while it holds a connection, cleared once it has
  * disconnected, so sv2_jdc_stop() can wait for an orderly teardown. */
@@ -144,9 +146,14 @@ struct jdc_material {
 };
 
 /* A declare awaiting Success / Error / ProvideMissingTransactions. */
+/* ProvideMissingTransactions answered for one declare, as many as a JDS
+ * needs, but not so many it can have us send its transactions over and over */
+#define SV2_JDC_MAX_PROVIDED	3
+
 struct jdc_pending {
 	bool live;
 	uint32_t request_id;
+	int provided;			/* ProvideMissingTransactions answered */
 	time_t sent;
 	struct jdc_material m;
 };
@@ -161,6 +168,7 @@ static struct {
 	int fd;
 	sv2_noise_session_t *noise;
 	mutex_t send_lock;
+	uint64_t generation; /* send_lock and jdc_lock for writes */
 	bool ready;			/* SetupConnection.Success seen */
 	uint32_t next_request_id;
 
@@ -172,6 +180,10 @@ static struct {
 	bool have_token;
 	struct jdc_token token;
 	time_t token_asked;
+	/* The last AllocateMiningJobToken, and whether it's unanswered, so only
+	 * its answer installs a token and builds a template */
+	uint32_t token_request_id;
+	bool token_waiting;
 	struct jdc_pending pending;
 	/*
 	 * Declare bookkeeping, all under jdc_lock.
@@ -231,6 +243,7 @@ static struct {
 static void jdc_lock_init_once(void)
 {
 	mutex_init(&jdc_lock);
+	mutex_init(&jdc_svc_lock);
 }
 
 static void jdc_declare_template(struct sv2_jdc_template *t);
@@ -415,6 +428,11 @@ static bool template_take_coinbase(struct sv2_jdc_template *t, const mining_coin
 	t->cb_version = cb->version;
 	t->cb_sequence = cb->sequence;
 	t->cb_locktime = cb->lock_time;
+	/* Spent as a uint64_t, so never negative */
+	if (cb->block_reward_remaining < 0) {
+		LOGWARNING("JDC template reward %"PRId64" is negative", cb->block_reward_remaining);
+		return false;
+	}
 	t->reward = cb->block_reward_remaining;
 	memcpy(t->script_sig_prefix, cb->script_sig_prefix, cb->script_sig_prefix_len);
 	t->script_sig_prefix_len = (uint8_t)cb->script_sig_prefix_len;
@@ -564,9 +582,14 @@ static struct sv2_jdc_template *template_build(void)
 	int count = 0, i;
 	uint32_t le;
 
-	if (!jdc_svc || !mining_ipc_service_ready(jdc_svc))
-		return NULL;
-	if (mining_ipc_create_new_block(jdc_svc, &tmpl) || !tmpl)
+	/* Once it has a template the service isn't freed till that's gone */
+	ensure_lock();
+	mutex_lock(&jdc_svc_lock);
+	if (!jdc_svc || !mining_ipc_service_ready(jdc_svc) ||
+	    mining_ipc_create_new_block(jdc_svc, &tmpl))
+		tmpl = NULL;
+	mutex_unlock(&jdc_svc_lock);
+	if (!tmpl)
 		return NULL;
 
 	t = ckzalloc(sizeof(*t));
@@ -912,21 +935,20 @@ static int sess_readframe(uint8_t **plain, size_t *plainlen, float timeout)
 }
 
 /* Encrypt and send one plaintext JD message. Single writer via send_lock. */
-static bool sess_send(uint8_t msg_type, const uint8_t *pay, size_t paylen)
+static bool sess_send(uint64_t generation, uint8_t msg_type, const uint8_t *pay, size_t paylen)
 {
 	uint8_t *frame = NULL, *ct = NULL;
 	size_t flen = 0, ctlen = 0;
 	bool ret = false;
 
-	if (sess.fd < 0 || !sess.noise)
-		return false;
 	if (!sv2_build_frame(0, msg_type, pay, (uint32_t)paylen, &frame, &flen))
 		return false;
 	mutex_lock(&sess.send_lock);
-	if (sv2_noise_encrypt_frame(sess.noise, frame, flen, &ct, &ctlen))
+	if (sess.fd >= 0 && sess.noise && (!generation || generation == sess.generation) &&
+	    sv2_noise_encrypt_frame(sess.noise, frame, flen, &ct, &ctlen))
 		ret = (write_socket(sess.fd, ct, ctlen) == (int)ctlen);
 	if (ret)
-		sess.tx_since_rx = true;
+		__atomic_store_n(&sess.tx_since_rx, true, __ATOMIC_RELAXED);
 	mutex_unlock(&sess.send_lock);
 	dealloc(frame);
 	dealloc(ct);
@@ -937,9 +959,12 @@ static void sess_disconnect(void)
 {
 	struct jdc_material drop;
 
+	mutex_lock(&sess.send_lock);
 	mutex_lock(&jdc_lock);
+	sess.generation++;
 	sess.ready = false;
 	sess.have_token = false;
+	sess.token_waiting = false;
 	sess.pending.live = false;
 	/* A reconnected JDS has no record of anything we declared, so every
 	 * template — including one it previously accepted — is declarable again. */
@@ -963,31 +988,34 @@ static void sess_disconnect(void)
 		close(sess.fd);
 		sess.fd = -1;
 	}
+	mutex_unlock(&sess.send_lock);
 	dealloc(sess.rx);
 	sess.rx_len = sess.rx_cap = 0;
 }
 
-/* TCP → Noise NX (certificate verified against the URL authority key). */
-static bool sess_handshake(void)
+/* TCP → Noise NX (certificate verified against the URL authority key), on a
+ * new connection not yet installed in sess. *noise is the caller's to free. */
+static bool sess_handshake(int fd, sv2_noise_session_t **noise)
 {
 	uint8_t act1[64], act2[234];
 
-	sess.noise = sv2_noise_client_session_new(sess.authority);
-	if (!sess.noise) {
+	*noise = sv2_noise_client_session_new(sess.authority);
+	if (!*noise) {
 		LOGWARNING("JDC failed to create a Noise session");
 		return false;
 	}
-	if (!sv2_noise_client_act1(sess.noise, act1) ||
-	    write_socket(sess.fd, act1, 64) != 64) {
+	if (!sv2_noise_client_act1(*noise, act1) ||
+	    write_socket(fd, act1, 64) != 64) {
 		LOGNOTICE("JDC failed to send handshake act1");
 		return false;
 	}
-	if (wait_read_select(sess.fd, 15) < 1 ||
-	    read_length(sess.fd, act2, sizeof(act2)) != (int)sizeof(act2)) {
+	/* 15 seconds for all of it, as a peer sending a byte at a time
+	 * would otherwise keep the read waiting forever */
+	if (read_length_timeout(fd, act2, sizeof(act2), 15) != (int)sizeof(act2)) {
 		LOGNOTICE("JDC failed to read handshake act2");
 		return false;
 	}
-	if (!sv2_noise_client_act2(sess.noise, act2, sizeof(act2))) {
+	if (!sv2_noise_client_act2(*noise, act2, sizeof(act2))) {
 		LOGWARNING("JDC JDS certificate verification failed");
 		return false;
 	}
@@ -1015,7 +1043,7 @@ static bool sess_setup(void)
 	snprintf(sc.vendor, sizeof(sc.vendor), "ckproxy");
 	snprintf(sc.firmware, sizeof(sc.firmware), "%s", PACKAGE"/"VERSION);
 	if (!sv2_encode_setup_connection(buf, sizeof(buf), &plen, &sc) ||
-	    !sess_send(SV2_MSG_SETUP_CONNECTION, buf, plen)) {
+	    !sess_send(0, SV2_MSG_SETUP_CONNECTION, buf, plen)) {
 		LOGNOTICE("JDC failed to send SetupConnection");
 		return false;
 	}
@@ -1032,6 +1060,10 @@ static bool sess_setup(void)
 		if (!sv2_decode_header(f, fl, &fr)) {
 			dealloc(f);
 			return false;
+		}
+		if (fr.extension_type & SV2_EXTENSION_MASK) {
+			dealloc(f);
+			continue;
 		}
 		pay = f + SV2_FRAME_HEADER_LEN;
 		if (fr.msg_type == SV2_MSG_SETUP_CONNECTION_SUCCESS) {
@@ -1073,10 +1105,12 @@ static void sess_allocate_token(void)
 	mutex_lock(&jdc_lock);
 	req.request_id = ++sess.next_request_id;
 	sess.token_asked = time(NULL);
+	sess.token_request_id = req.request_id;
+	sess.token_waiting = true;
 	mutex_unlock(&jdc_lock);
 
 	if (!sv2_encode_allocate_mining_job_token(buf, sizeof(buf), &plen, &req) ||
-	    !sess_send(SV2_MSG_ALLOCATE_MINING_JOB_TOKEN, buf, plen)) {
+	    !sess_send(0, SV2_MSG_ALLOCATE_MINING_JOB_TOKEN, buf, plen)) {
 		LOGNOTICE("JDC failed to send AllocateMiningJobToken");
 		return;
 	}
@@ -1092,7 +1126,9 @@ static void sess_allocate_token(void)
  */
 static bool sess_declare(struct sv2_jdc_template *t)
 {
-	uint8_t obuf[SV2_MAX_B0_255 + SV2_JDC_MAX_OUTPUT + 16];
+	/* Every payout the token allows, with its first output's value and the
+	 * commitment output added */
+	uint8_t obuf[SV2_MAX_PAYOUT_BLOB + 9 + SV2_MAX_B0_255 + 16];
 	struct jdc_material m, drop;
 	struct sv2_jdc_channel chan;
 	struct sv2_declare_mining_job decl;
@@ -1102,6 +1138,7 @@ static bool sess_declare(struct sv2_jdc_template *t)
 	size_t olen, need, plen = 0;
 	uint16_t payouts_len;
 	uint32_t request_id;
+	uint64_t generation;
 	bool sent = false, installed = false;
 	int hole, i;
 
@@ -1162,6 +1199,7 @@ static bool sess_declare(struct sv2_jdc_template *t)
 		}
 		return false;
 	}
+	generation = sess.generation;
 	m.token_len = sess.token.token_len;
 	memcpy(m.token, sess.token.token, sess.token.token_len);
 	payouts_len = sess.token.payouts_len;
@@ -1169,6 +1207,7 @@ static bool sess_declare(struct sv2_jdc_template *t)
 	request_id = ++sess.next_request_id;
 	sess.pending.live = true;
 	sess.pending.request_id = request_id;
+	sess.pending.provided = 0;
 	sess.pending.sent = time(NULL);
 	if (sess.attempt_id != t->id) {
 		sess.attempt_id = t->id;
@@ -1222,25 +1261,6 @@ static bool sess_declare(struct sv2_jdc_template *t)
 	}
 	m.t = sv2_jdc_template_ref(t);
 
-	/*
-	 * Publish the material before the declare goes out: the JDS asks for
-	 * transactions on the session thread within a millisecond, while this
-	 * thread is still inside sess_send().
-	 */
-	mutex_lock(&jdc_lock);
-	if (sess.pending.live && sess.pending.request_id == request_id) {
-		drop = sess.pending.m;
-		sess.pending.m = m;
-		installed = true;
-	}
-	mutex_unlock(&jdc_lock);
-	if (!installed) {
-		/* The session dropped while this was being built. */
-		LOGINFO("JDC declare req=%u abandoned before sending", request_id);
-		goto out;
-	}
-	material_clear(&drop);
-
 	if (t->txns) {
 		wtxids = ckalloc((size_t)t->txns * 32);
 		for (i = 0; i < t->txns; i++)
@@ -1265,7 +1285,27 @@ static bool sess_declare(struct sv2_jdc_template *t)
 		LOGWARNING("JDC failed to encode DeclareMiningJob (%zu bytes)", need);
 		goto out;
 	}
-	if (!sess_send(SV2_MSG_DECLARE_MINING_JOB, buf, plen)) {
+	/*
+	 * Publish the material before the declare goes out: the JDS asks for
+	 * transactions on the session thread within a millisecond, while this
+	 * thread is still inside sess_send().
+	 */
+	mutex_lock(&jdc_lock);
+	if (sess.generation == generation && sess.pending.live &&
+	    sess.pending.request_id == request_id) {
+		drop = sess.pending.m;
+		sess.pending.m = m;
+		installed = true;
+	}
+	mutex_unlock(&jdc_lock);
+	if (!installed) {
+		/* The session dropped while this was being built. */
+		LOGINFO("JDC declare req=%u abandoned before sending", request_id);
+		goto out;
+	}
+	material_clear(&drop);
+
+	if (!sess_send(generation, SV2_MSG_DECLARE_MINING_JOB, buf, plen)) {
 		LOGNOTICE("JDC failed to send DeclareMiningJob req=%u", request_id);
 		goto out;
 	}
@@ -1284,7 +1324,8 @@ out:
 	if (!sent) {
 		/* Never reached the wire: a prompt retry is free. */
 		mutex_lock(&jdc_lock);
-		declare_failed_locked(1, false);
+		if (sess.generation == generation && sess.pending.request_id == request_id)
+			declare_failed_locked(1, false);
 		mutex_unlock(&jdc_lock);
 	}
 	return sent;
@@ -1354,6 +1395,34 @@ static void custom_failed_locked(int delay)
 	sess.retry_after = time(NULL) + delay;
 }
 
+/* Validate untrusted positions and wire size before allocating a reply. */
+static bool missing_reply_size(const struct sv2_jdc_template *t,
+			       const struct sv2_provide_missing_transactions *req,
+			       size_t *size)
+{
+	uint8_t seen[(SV2_MAX_JD_TXNS + 7) / 8] = {0};
+	size_t need = 6;
+	unsigned int i;
+
+	*size = 0;
+	if (t->txns < 0 || t->txns > SV2_MAX_JD_TXNS || req->unknown_count > t->txns)
+		return false;
+	for (i = 0; i < req->unknown_count; i++) {
+		unsigned int pos = req->unknown_tx_position_list[i];
+		uint32_t len;
+
+		if (pos >= (unsigned int)t->txns || (seen[pos / 8] & (1u << (pos % 8))))
+			return false;
+		seen[pos / 8] |= 1u << (pos % 8);
+		len = t->txn[pos].len;
+		if (len > SV2_MAX_TX_BYTES || 3u + len > SV2_MAX_JD_PAYLOAD - need)
+			return false;
+		need += 3u + len;
+	}
+	*size = need;
+	return true;
+}
+
 /* Reply to ProvideMissingTransactions with the raw bytes of the positions the
  * JDS is missing, in the order it asked for them. */
 static void sess_provide_missing(const uint8_t *pay, uint32_t plen)
@@ -1373,7 +1442,9 @@ static void sess_provide_missing(const uint8_t *pay, uint32_t plen)
 	sess.provide_missing++;
 	mutex_lock(&jdc_lock);
 	if (sess.pending.live && sess.pending.m.t &&
-	    req.request_id == sess.pending.request_id) {
+	    req.request_id == sess.pending.request_id &&
+	    sess.pending.provided < SV2_JDC_MAX_PROVIDED) {
+		sess.pending.provided++;
 		t = sess.pending.m.t;
 		t->refcount++;
 	}
@@ -1383,15 +1454,10 @@ static void sess_provide_missing(const uint8_t *pay, uint32_t plen)
 			  req.request_id);
 		goto out;
 	}
-	/* Positions index the wtxid list we sent, so anything outside it means
-	 * the JDS and we disagree about the declare — abandon it. */
-	for (i = 0; i < req.unknown_count; i++) {
-		if (req.unknown_tx_position_list[i] >= t->txns) {
-			LOGWARNING("JDC ProvideMissingTransactions position %u outside "
-				   "our %d transactions", req.unknown_tx_position_list[i],
-				   t->txns);
-			goto out;
-		}
+	if (!missing_reply_size(t, &req, &need)) {
+		LOGWARNING("JDC invalid or oversized ProvideMissingTransactions req=%u",
+			   req.request_id);
+		goto out;
 	}
 
 	memset(&rep, 0, sizeof(rep));
@@ -1411,14 +1477,13 @@ static void sess_provide_missing(const uint8_t *pay, uint32_t plen)
 		rep.transactions = txs;
 		rep.tx_lens = lens;
 	}
-	need = sv2_provide_missing_tx_success_encoded_size(&rep);
 	buf = ckalloc(need);
 	if (!sv2_encode_provide_missing_transactions_success(buf, need, &elen, &rep)) {
 		LOGWARNING("JDC failed to encode %u missing transactions (%zu bytes)",
 			   rep.tx_count, need);
 		goto out;
 	}
-	if (!sess_send(SV2_MSG_PROVIDE_MISSING_TRANSACTIONS_SUCCESS, buf, elen)) {
+	if (!sess_send(0, SV2_MSG_PROVIDE_MISSING_TRANSACTIONS_SUCCESS, buf, elen)) {
 		LOGNOTICE("JDC failed to send ProvideMissingTransactions.Success");
 		goto out;
 	}
@@ -1605,13 +1670,18 @@ void sv2_jdc_solved(const struct sv2_jdc_solution *sol)
 {
 	struct sv2_push_solution ps;
 	uint8_t buf[SV2_PUSH_SOLUTION_MAX_BYTES];
+	char reason[128] = {}, debug[256] = {};
 	size_t plen = 0;
 	int accepted = 0;
+	uint64_t generation;
+	bool ready;
 
 	if (!sol || !sol->t)
 		return;
 	mutex_lock(&jdc_lock);
 	sess.solutions++;
+	generation = sess.generation;
+	ready = sess.ready;
 	mutex_unlock(&jdc_lock);
 
 	/*
@@ -1632,8 +1702,8 @@ void sv2_jdc_solved(const struct sv2_jdc_solution *sol)
 		ps.ntime = sol->ntime;
 		ps.nbits = sol->nbits;
 		ps.version = sol->version;
-		if (sv2_encode_push_solution(buf, sizeof(buf), &plen, &ps) &&
-		    sess_send(SV2_MSG_PUSH_SOLUTION, buf, plen)) {
+		if (ready && sv2_encode_push_solution(buf, sizeof(buf), &plen, &ps) &&
+		    sess_send(generation, SV2_MSG_PUSH_SOLUTION, buf, plen)) {
 			LOGWARNING("JDC PushSolution sent for height %d nonce %08x "
 				   "enonce %u bytes", sol->t->height, sol->nonce,
 				   sol->extranonce_len);
@@ -1651,14 +1721,14 @@ void sv2_jdc_solved(const struct sv2_jdc_solution *sol)
 	 */
 	if (mining_ipc_submit_solution(sol->t->tmpl, sol->version, sol->ntime,
 				       sol->nonce, sol->coinbase, sol->coinbase_len,
-				       &accepted)) {
+				       &accepted, reason, sizeof(reason), debug, sizeof(debug))) {
 		LOGWARNING("JDC local block submit height %d template %"PRIu64" failed on "
 			   "the mining IPC", sol->t->height, sol->t->id);
 		return;
 	}
 	LOGWARNING("JDC local block submit height %d template %"PRIu64" coinbase %zu "
-		   "bytes: %s by our node", sol->t->height, sol->t->id,
-		   sol->coinbase_len, accepted ? "ACCEPTED" : "rejected");
+		   "bytes: %s by our node %s %s", sol->t->height, sol->t->id,
+		   sol->coinbase_len, accepted ? "ACCEPTED" : "rejected", reason, debug);
 }
 
 /*
@@ -1699,7 +1769,8 @@ static void sess_handle_frame(const uint8_t *frame, size_t flen)
 	const uint8_t *pay;
 	uint32_t plen;
 
-	if (!sv2_decode_header(frame, flen, &fr))
+	if (!sv2_decode_header(frame, flen, &fr) ||
+	    (fr.extension_type & SV2_EXTENSION_MASK))
 		return;
 	if (fr.msg_length > SV2_MAX_JD_PAYLOAD ||
 	    flen < SV2_FRAME_HEADER_LEN + fr.msg_length)
@@ -1746,6 +1817,15 @@ static void sess_handle_frame(const uint8_t *frame, size_t flen)
 			break;
 		}
 		mutex_lock(&jdc_lock);
+		/* A JDS sending tokens unasked would have us build template
+		 * after template */
+		if (!sess.token_waiting || ok.request_id != sess.token_request_id) {
+			mutex_unlock(&jdc_lock);
+			LOGNOTICE("JDC AllocateMiningJobToken.Success req=%u not asked for",
+				  ok.request_id);
+			break;
+		}
+		sess.token_waiting = false;
 		memset(&sess.token, 0, sizeof(sess.token));
 		sess.token.token_len = ok.mining_job_token_len;
 		memcpy(sess.token.token, ok.mining_job_token, ok.mining_job_token_len);
@@ -1961,7 +2041,7 @@ static bool sess_service(void)
 
 		if (rc == 1) {
 			sess.last_rx = time(NULL);
-			sess.tx_since_rx = false;
+			__atomic_store_n(&sess.tx_since_rx, false, __ATOMIC_RELAXED);
 			sess_handle_frame(plain, plainlen);
 			dealloc(plain);
 			continue;
@@ -1975,17 +2055,39 @@ static bool sess_service(void)
 
 static bool sess_connect(void)
 {
-	sess.fd = connect_socket(sess.host, sess.port);
-	if (sess.fd < 0) {
-		LOGINFO("JDC failed to connect to JDS %s:%s", sess.host, sess.port);
+	sv2_noise_session_t *noise = NULL;
+	bool handshaken;
+	int fd;
+
+	/* Connect and handshake before taking send_lock, as either can block
+	 * on the network and a thread waiting on that lock for a minute
+	 * aborts. Senders see no session until it's installed below. */
+	fd = connect_socket(sess.host, sess.port);
+	handshaken = fd >= 0 && sess_handshake(fd, &noise);
+	/* Never installed, so no sender ever sees a failed session */
+	if (!handshaken) {
+		if (noise)
+			sv2_noise_session_free(noise);
+		if (fd >= 0)
+			Close(fd);
 		return false;
 	}
-	if (!sess_handshake() || !sess_setup()) {
+
+	/* Lifecycle and outbound Noise state share one lock. No old sender may
+	 * observe a half-built replacement session or a reused socket fd. */
+	mutex_lock(&sess.send_lock);
+	mutex_lock(&jdc_lock);
+	sess.generation++;
+	mutex_unlock(&jdc_lock);
+	sess.fd = fd;
+	sess.noise = noise;
+	mutex_unlock(&sess.send_lock);
+	if (!sess_setup()) {
 		sess_disconnect();
 		return false;
 	}
 	sess.last_rx = time(NULL);
-	sess.tx_since_rx = false;
+	__atomic_store_n(&sess.tx_since_rx, false, __ATOMIC_RELAXED);
 	mutex_lock(&jdc_lock);
 	sess.ready = true;
 	mutex_unlock(&jdc_lock);
@@ -2032,7 +2134,7 @@ static void *jdc_session(void __maybe_unused *arg)
 			 * after something we sent as a dead session and rebuild it
 			 * rather than keep declaring into it.
 			 */
-			if (sess.tx_since_rx &&
+			if (__atomic_load_n(&sess.tx_since_rx, __ATOMIC_RELAXED) &&
 			    now - sess.last_rx >= SV2_JDC_SILENCE_SECS) {
 				LOGWARNING("JDC no response from JDS %s:%s for %ds, "
 					   "dropping the session", sess.host, sess.port,
@@ -2157,7 +2259,15 @@ static void *jdc_tipwaiter(void __maybe_unused *arg)
 
 	while (!ckpool.shutdown) {
 		mining_tip new_tip = {};
-		int rc = mining_ipc_wait_tip_changed(ctx, tip.hash, 5.0, &new_tip);
+		tv_t wait_start, wait_end;
+		int rc;
+
+		/* A new tip returns immediately; the 1 second timeout only
+		 * bounds how often we wake to refresh, notice a dropped
+		 * connection, or see a shutdown request. */
+		tv_time(&wait_start);
+		rc = mining_ipc_wait_tip_changed(ctx, tip.hash, 1.0, &new_tip);
+		tv_time(&wait_end);
 
 		if (!rc) {
 			if (memcmp(new_tip.hash, tip.hash, 64)) {
@@ -2200,14 +2310,22 @@ static void *jdc_tipwaiter(void __maybe_unused *arg)
 			/*
 			 * Same tip: due a fee-bump refresh if the interval has
 			 * elapsed (queue_build decides). Normally this is the wait
-			 * timing out, but it also returns immediately while
-			 * bitcoind has not connected a block since it started (its
-			 * notification tip is unset and so never compares equal to
-			 * ours), so it cannot be relied on for pacing — sleep
-			 * before asking again or we spin at IPC speed.
+			 * timing out, which paces the loop by itself. Should it
+			 * ever return early with the same tip, sleep before asking
+			 * again rather than spin at IPC speed, but never after a
+			 * full wait, where sleeping would only delay noticing a
+			 * new block.
 			 */
 			queue_build(false);
-			cksleep_ms(SV2_JDC_TIP_POLL_MS);
+			if (ms_tvdiff(&wait_end, &wait_start) < SV2_JDC_TIP_POLL_MS)
+				cksleep_ms(SV2_JDC_TIP_POLL_MS);
+			continue;
+		}
+		/* bitcoind is shutting down and returns at once on every call
+		 * until it drops the connection, so pace the retries instead of
+		 * spinning on it. */
+		if (rc == MINING_IPC_NO_TIP) {
+			cksleep_ms(1000);
 			continue;
 		}
 
@@ -2263,7 +2381,7 @@ void sv2_jdc_start(void)
 	sess.fd = -1;
 	sess.proxy_id = -1;
 	for (i = 0; i < ckpool.proxies; i++) {
-		if (ckpool.proxyjds[i]) {
+		if (proxy_jds(i)) {
 			sess.proxy_id = i;
 			break;
 		}
@@ -2275,7 +2393,9 @@ void sv2_jdc_start(void)
 			   "will keep retrying", ckpool.ipcmining);
 	}
 	ensure_lock();
+	mutex_lock(&jdc_svc_lock);
 	jdc_svc = mining_ipc_service_connect(ckpool.ipcmining);
+	mutex_unlock(&jdc_svc_lock);
 	if (!jdc_svc) {
 		LOGWARNING("JDC failed to start the mining IPC template service on %s",
 			   ckpool.ipcmining);
@@ -2301,19 +2421,23 @@ void sv2_jdc_start(void)
 /*
  * Called from the main thread once ckpool.shutdown is set, before the process
  * exits. Drops the template service, then waits — bounded well above the tip
- * thread's own 5s wait window — for that thread to disconnect on its own
+ * thread's own 1s wait window — for that thread to disconnect on its own
  * capnp-affine thread. Safe to call unconditionally.
  */
 void sv2_jdc_stop(void)
 {
-	mining_ipc_service *svc = jdc_svc;
+	mining_ipc_service *svc;
 	int waited = 0;
 
-	if (svc) {
-		jdc_svc = NULL;
+	/* Waiting for any template being made with it */
+	ensure_lock();
+	mutex_lock(&jdc_svc_lock);
+	svc = jdc_svc;
+	jdc_svc = NULL;
+	mutex_unlock(&jdc_svc_lock);
+	if (svc)
 		mining_ipc_service_disconnect(svc);
-	}
-	while (jdc_tip_ctx && waited++ < 200)
+	while (jdc_tip_ctx && waited++ < 60)
 		cksleep_ms(50);
 }
 

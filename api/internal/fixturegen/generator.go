@@ -314,6 +314,7 @@ func (g *Generator) Extra() []string {
 		g.line("Client %d set difficulty to %d via password parameter (pinned)", c, 4096),
 		g.line("SUBMIT BLOCK GOT NO RESPONSE!"),
 		g.line("Block %d solved by %s accepted on SV2/JD", g.Height, FullWorker(1, 0)),
+		g.line("Block %d solved by %s accepted on SV2/JD", g.Height, "(unknown)"),
 		g.line("Possible stale share block solve diff %s !", f(g.NetworkDiff, 6)),
 		g.line("Solved and confirmed block!"),
 	}

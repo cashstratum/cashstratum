@@ -32,6 +32,7 @@
 #include "ckpool.h"
 #include "libckpool.h"
 #include "bitcoin.h"
+#include "cashaddr_simple.h"
 #include "coinbase_final.h"
 #include "coinbase_scriptsig.h"
 #include "sha2.h"
@@ -45,6 +46,7 @@
 #ifdef HAVE_SV2
 #include "sv2_strat.h"
 #include "sv2_jd.h"
+#include "sv2_tx.h"
 #endif
 
 /* Consistent across all pool instances */
@@ -190,7 +192,7 @@ struct user_instance {
 	bool btcaddress;
 	bool script;
 	/* Set for a solo user whose username did not classify as a BCH
-	 * address: authorised anyway (smart-fallback decision D2), mining to
+	 * address: authorised anyway (smart fallback), mining to
 	 * the pool's own bchaddress via a copy of sdata->txnbin/txnlen. */
 	bool pool_fallback;
 
@@ -582,6 +584,15 @@ struct stratifier_data {
 	mutex_t proxy_lock; /* Protects all proxy data */
 	proxy_t *subproxy; /* Which subproxy this sdata belongs to in proxy mode */
 };
+
+/* Every payout script buffer must hold the longest script an address can
+ * produce (35 bytes, P2SH32), and its length is written as a one-byte
+ * varint in the coinbase, so it must also stay below 0xfd. */
+_Static_assert(sizeof(((struct user_instance *)0)->txnbin) >= BCH_ADDR_SCRIPT_MAX &&
+	       sizeof(((struct stratifier_data *)0)->txnbin) >= BCH_ADDR_SCRIPT_MAX &&
+	       sizeof(((struct stratifier_data *)0)->pooltxnbin) >= BCH_ADDR_SCRIPT_MAX &&
+	       BCH_ADDR_SCRIPT_MAX < 0xfd,
+	       "payout script buffers too small for a P2SH32 script");
 
 /* The pool-wide round best is read outside stats_lock by the submit paths as
  * a pre-filter for check_best_diff(). Keep that read and every store atomic
@@ -1251,7 +1262,7 @@ static void generate_userwbs(sdata_t *sdata, workbase_t *wb)
 	ck_wlock(&sdata->instance_lock);
 	HASH_ITER(hh, sdata->user_instances, instance, tmp) {
 		/* Cover both real address users and pool-fallback users
-		 * (decision D2) -- both have a valid txnbin/txnlen to splice
+		 * -- both have a valid txnbin/txnlen to splice
 		 * into their per-user coinb2. */
 		if (!instance->txnlen)
 			continue;
@@ -1418,8 +1429,10 @@ static void add_base(sdata_t *sdata, workbase_t *wb, bool *new_block)
 			continue;
 		if (tmp->readcount)
 			continue;
-		/*  Age old workbases older than 10 minutes old */
-		if (tmp->gentime.tv_sec < wb->gentime.tv_sec - 600) {
+		/* Age old workbases older than 10 minutes old, and the oldest
+		 * of any more than an upstream flooding work could make */
+		if (tmp->gentime.tv_sec < wb->gentime.tv_sec - 600 ||
+		    HASH_COUNT(sdata->workbases) > MAX_WORKBASES) {
 			HASH_DEL(sdata->workbases, tmp);
 			ck_wunlock(&sdata->workbase_lock);
 
@@ -1846,6 +1859,7 @@ out:
  * so the caller can fall back to GBT. */
 static workbase_t *build_ipc_workbase(void)
 {
+	sdata_t *sdata = ckpool.sdata;
 	unsigned char branch[MINING_MAX_MERKLES][32];
 	unsigned char header[80], rev[32], swap[32];
 	mining_block_template *tmpl = NULL;
@@ -1886,6 +1900,20 @@ static workbase_t *build_ipc_workbase(void)
 		rev[i] = header[4 + 31 - i];
 	swap_256(swap, rev);
 	__bin2hex(wb->prevhash, swap, 32);
+
+	/* IPC does not expose MTP. Cache the parent's RPC result on its workbase
+	 * instead of making node calls on the connector's receive thread. */
+	ck_rlock(&sdata->workbase_lock);
+	if (sdata->current_workbase &&
+	    !strcmp(sdata->current_workbase->prevhash, wb->prevhash))
+		wb->mintime = sdata->current_workbase->mintime;
+	ck_runlock(&sdata->workbase_lock);
+	if (!wb->mintime) {
+		char parent[65];
+
+		__bin2hex(parent, rev, 32);
+		wb->mintime = generator_get_block_mintime(parent);
+	}
 
 	/* Coinbase-derived fields. */
 	wb->coinbasevalue = cb.block_reward_remaining;
@@ -3838,6 +3866,8 @@ static void update_notify(const char *cmd)
 	wb->enonce1varlen = proxy->enonce1varlen;
 	wb->enonce2varlen = proxy->enonce2varlen;
 	wb->diff = proxy->diff;
+	/* SV2 targets belong to jobs; proxy state may already have advanced. */
+	yyjson_obj_get_double(&wb->diff, val, "sv2_job_diff");
 	ck_runlock(&dsdata->workbase_lock);
 
 	add_base(dsdata, wb, &new_block);
@@ -4739,7 +4769,9 @@ static void reset_bestshares_unattributed(sdata_t *sdata)
  * mixed-case spellings of the same CashAddr all collapse onto the same
  * account: <prefix>:<lowercase payload>, where <prefix> is the chain's own
  * bch_get_cashaddr_prefix() (bitcoincash / bchtest / bchreg), detected at
- * startup. Legacy Base58 (no ':' and length != 42) is copied byte-for-byte
+ * startup. A bare CashAddr is any valid address of a bare-CashAddr length
+ * (42 characters for a 20-byte hash, 61 for a 32-byte P2SH32 hash). Legacy
+ * Base58 (no ':' and never one of those lengths) is copied byte-for-byte
  * unchanged -- it is case-significant and prefix-less. Non-address
  * usernames are copied unchanged too. `in` and `out` must not overlap.
  * When !ckpool.proxy this makes one local, no-RPC generator_checkaddr()
@@ -4751,7 +4783,7 @@ static void canonicalise_username(const char *in, char *out, size_t outlen)
 	if (!ckpool.proxy)
 		addr_valid = generator_checkaddr(in, &script_unused, &segwit_unused);
 
-	if (addr_valid && (strchr(in, ':') || strlen(in) == 42)) {
+	if (addr_valid && bch_addr_is_cashaddr_shaped(in)) {
 		char *p;
 
 		if (strchr(in, ':'))
@@ -5018,6 +5050,7 @@ static void block_solve(yyjson_mut_doc *doc)
 	free(msg);
 
 	free(workername);
+	free(protocol);
 
 	block_share_summary(sdata);
 	/* finder is NULL here only when the block message carried no
@@ -5848,7 +5881,9 @@ retry:
 		send_unix_msg(umsg->sockd, msg);
 		goto retry;
 	}
-	/* Parse API commands here to return a message to sockd */
+	/* Parse API commands here to return a message to sockd. A command's
+	 * argument may be missing, so take it with cmd_arg() to stay within the
+	 * message. */
 	if (cmdmatch(buf, "clients")) {
 		getclients(sdata, &umsg->sockd);
 		goto retry;
@@ -5862,31 +5897,31 @@ retry:
 		goto retry;
 	}
 	if (cmdmatch(buf, "getclient")) {
-		getclient(sdata, buf + 10, &umsg->sockd);
+		getclient(sdata, cmd_arg(buf, 10), &umsg->sockd);
 		goto retry;
 	}
 	if (cmdmatch(buf, "getuser")) {
-		getuser(sdata, buf + 8, &umsg->sockd);
+		getuser(sdata, cmd_arg(buf, 8), &umsg->sockd);
 		goto retry;
 	}
 	if (cmdmatch(buf, "getworker")) {
-		getworker(sdata, buf + 10, &umsg->sockd);
+		getworker(sdata, cmd_arg(buf, 10), &umsg->sockd);
 		goto retry;
 	}
 	if (cmdmatch(buf, "userclients")) {
-		userclients(sdata, buf + 12, &umsg->sockd);
+		userclients(sdata, cmd_arg(buf, 12), &umsg->sockd);
 		goto retry;
 	}
 	if (cmdmatch(buf, "workerclients")) {
-		workerclients(sdata, buf + 14, &umsg->sockd);
+		workerclients(sdata, cmd_arg(buf, 14), &umsg->sockd);
 		goto retry;
 	}
 	if (cmdmatch(buf, "getproxy")) {
-		getproxy(sdata, buf + 9, &umsg->sockd);
+		getproxy(sdata, cmd_arg(buf, 9), &umsg->sockd);
 		goto retry;
 	}
 	if (cmdmatch(buf, "setproxy")) {
-		setproxy(sdata, buf + 9, &umsg->sockd);
+		setproxy(sdata, cmd_arg(buf, 9), &umsg->sockd);
 		goto retry;
 	}
 	if (cmdmatch(buf, "poolstats")) {
@@ -5894,11 +5929,11 @@ retry:
 		goto retry;
 	}
 	if (cmdmatch(buf, "proxyinfo")) {
-		proxyinfo(sdata, buf + 10, &umsg->sockd);
+		proxyinfo(sdata, cmd_arg(buf, 10), &umsg->sockd);
 		goto retry;
 	}
 	if (cmdmatch(buf, "ucinfo")) {
-		user_clientinfo(sdata, buf + 7, &umsg->sockd);
+		user_clientinfo(sdata, cmd_arg(buf, 7), &umsg->sockd);
 		goto retry;
 	}
 	if (cmdmatch(buf,"uptime")) {
@@ -5906,7 +5941,7 @@ retry:
 		goto retry;
 	}
 	if (cmdmatch(buf, "wcinfo")) {
-		worker_clientinfo(sdata, buf + 7, &umsg->sockd);
+		worker_clientinfo(sdata, cmd_arg(buf, 7), &umsg->sockd);
 		goto retry;
 	}
 
@@ -6338,6 +6373,36 @@ static int64_t useragent_diff_match(const char *ua, const char **pattern)
 		*pattern = builtin_useragent_diff[i].pattern;
 		return mindiff_override_diff(builtin_useragent_diff[i].legacy,
 					     builtin_useragent_diff[i].diff);
+	}
+	return 0;
+}
+
+/* Find the first mindiff_overrides pattern that is a case-insensitive
+ * substring of the worker-name segment of workername, the part after the
+ * first '.' or '_'. Returns its difficulty clamped to [mindiff, maxdiff] and
+ * sets *pattern, or returns 0 when nothing matches.
+ *
+ * Only the worker-name segment is matched, never the address. A BCH cashaddr
+ * shares its base32 charset with these short keys and can substring-collide
+ * inside the address (e.g. "s9"), and matching the whole string would also let
+ * any miner select a high-difficulty override simply by naming its worker
+ * after one. */
+static int64_t workername_diff_match(const char *workername, const char **pattern)
+{
+	const char *wname = workername ? strpbrk(workername, "._") : NULL;
+	int i;
+
+	if (!wname)
+		return 0;
+	wname++;
+	for (i = 0; i < ckpool.mindiff_overrides_count; i++) {
+		int64_t override_diff = ckpool.mindiff_overrides[i].diff;
+
+		if (override_diff <= 0 || !strcasestr(wname, ckpool.mindiff_overrides[i].pattern))
+			continue;
+		*pattern = ckpool.mindiff_overrides[i].pattern;
+		/* An override must never pin a client outside [mindiff, maxdiff] */
+		return clamp_requested_diff(override_diff);
 	}
 	return 0;
 }
@@ -7050,11 +7115,11 @@ static worker_instance_t *get_worker(sdata_t *sdata, user_instance_t *user, cons
 /* This simply strips off the first part of the workername and matches it to a
  * user or creates a new one. Needs to be entered with client holding a ref
  * count. */
-/* Decision D2 (smart fallback): true when username is "address-shaped" --
+/* Smart fallback: true when username is "address-shaped" --
  * it looks like an attempted BCH address even if it turns out not to
- * validate. Covers an explicit cashaddr prefix, a bare-cashaddr length and
- * charset, or a legacy Base58Check leading version character, length and
- * charset. Deliberately conservative: it must not match ordinary worker
+ * validate. Covers an explicit cashaddr prefix, a bare-cashaddr length (42,
+ * or 61 for a P2SH32) and charset, or a legacy Base58Check leading version
+ * character, length and charset. Deliberately conservative: it must not match ordinary worker
  * names such as "rig01", "alice" or "worker". Used by the solo auth
  * gate to distinguish a typo'd address (reject with an explicit error)
  * from a genuinely non-address username (pool-fallback authorize). */
@@ -7077,7 +7142,7 @@ static bool looks_like_address(const char *username)
 	    !strncasecmp(username, "bchreg:", 7))
 		return true;
 
-	if (len == 42) {
+	if (len == CASHADDR_BARE_LEN_HASH160 || len == CASHADDR_BARE_LEN_HASH256) {
 		bool all_cashaddr = true;
 
 		for (i = 0; i < len; i++) {
@@ -7117,7 +7182,7 @@ static bool looks_like_address(const char *username)
 static user_instance_t *generate_user(stratum_instance_t *client,
 				      const char *workername)
 {
-	char *base_username = strdupa(workername), *username;
+	char *base_username, *username;
 	char canon_username[CANON_USERNAME_SIZE];
 	bool new_user = false, new_worker = false;
 	bool addr_valid = false, addr_script = false, addr_segwit = false;
@@ -7126,9 +7191,12 @@ static user_instance_t *generate_user(stratum_instance_t *client,
 	user_instance_t *user;
 	int len;
 
+	/* Callers normally validate at the protocol boundary. Keep this safe
+	 * for every caller, before strdupa/strsep can see an empty identity. */
+	if (unlikely(workername_error(workername)))
+		return NULL;
+	base_username = strdupa(workername);
 	username = strsep(&base_username, "._");
-	if (!username || !strlen(username))
-		username = base_username;
 	len = strlen(username);
 	if (unlikely(len > 127))
 		username[127] = '\0';
@@ -7190,7 +7258,7 @@ static user_instance_t *generate_user(stratum_instance_t *client,
 				addr_valid = false;
 			}
 		}
-		/* Solo BCH mining, smart fallback (decision D2): a username
+		/* Solo BCH mining, smart fallback: a username
 		 * that is not a valid address but is address-shaped (a typo)
 		 * is left to the auth gate in parse_authorise() to reject
 		 * with an explicit error; any other non-address username
@@ -7427,7 +7495,7 @@ static bool parse_authorise(stratum_instance_t *client, yyjson_mut_val *params_v
 			    yyjson_mut_doc **err_doc)
 {
 	user_instance_t *user;
-	const char *buf, *pass;
+	const char *buf, *pass, *name_error;
 	bool ret = false, was_pinned;
 	int arr_size;
 	ts_t now;
@@ -7446,40 +7514,12 @@ static bool parse_authorise(stratum_instance_t *client, yyjson_mut_val *params_v
 		goto out;
 	}
 	buf = yyjson_mut_get_str(yyjson_mut_arr_get(params_val, 0));
-	if (!buf) {
-		*err_doc = yyjson_string("Invalid workername parameter");
+	/* Also rejects control characters, which would let a client forge
+	 * log lines */
+	name_error = workername_error(buf);
+	if (name_error) {
+		*err_doc = yyjson_string(name_error);
 		goto out;
-	}
-	if (!strlen(buf)) {
-		*err_doc = yyjson_string("Empty workername parameter");
-		goto out;
-	}
-	if (!memcmp(buf, ".", 1) || !memcmp(buf, "_", 1)) {
-		*err_doc = yyjson_string("Empty username parameter");
-		goto out;
-	}
-	if (strchr(buf, '/')) {
-		*err_doc = yyjson_string("Invalid character in username");
-		goto out;
-	}
-	/* Reject control characters outright. The workername is stored, is
-	 * echoed into the sharelog record, and reaches half a dozen log
-	 * format strings; a newline in it lets an unauthenticated client
-	 * forge whole log lines, up to and including a fake block-solve
-	 * record. No legitimate miner sends one -- a stratum username is a
-	 * JSON string, so a real control character has to be deliberately
-	 * escaped to get here. DEL (0x7f) is included; bytes >= 0x80 are not,
-	 * as they cannot terminate or start a log line and rejecting them
-	 * would break non-ASCII worker names that work today. */
-	{
-		const unsigned char *p;
-
-		for (p = (const unsigned char *)buf; *p; p++) {
-			if (unlikely(*p < 0x20 || *p == 0x7f)) {
-				*err_doc = yyjson_string("Control character in username");
-				goto out;
-			}
-		}
 	}
 	pass = yyjson_mut_get_str(yyjson_mut_arr_get(params_val, 1));
 	user = generate_user(client, buf);
@@ -7507,36 +7547,16 @@ static bool parse_authorise(stratum_instance_t *client, yyjson_mut_val *params_v
 	if (client->rental_diff) {
 		LOGINFO("Client %s workername '%s' skipping mindiff_overrides pattern loop, rental difficulty already applied",
 			client->identity, client->workername);
-	} else if (ckpool.mindiff_overrides_count) {
-		/* Match only the worker-name segment, never the address. A BCH
-		 * cashaddr shares its base32 charset with these short keys and
-		 * can substring-collide inside the address (see the "s9" case
-		 * noted above), and matching the whole string would also let any
-		 * miner select a high-difficulty override simply by naming its
-		 * worker after one. */
-		const char *wname = strpbrk(client->workername, "._");
-		int i;
+	} else {
+		const char *pattern = NULL;
+		int64_t override_diff = workername_diff_match(client->workername, &pattern);
 
-		wname = wname ? wname + 1 : NULL;
-		for (i = 0; wname && i < ckpool.mindiff_overrides_count; i++) {
-			const char *pattern = ckpool.mindiff_overrides[i].pattern;
-			int64_t override_diff = ckpool.mindiff_overrides[i].diff;
-
-			/* Case-insensitive substring match for worker patterns */
-			if (!strcasestr(wname, pattern) || override_diff <= 0)
-				continue;
-			/* Clamp to the pool's configured bounds -- an override
-			 * must never pin a client outside [mindiff, maxdiff]. */
-			if (ckpool.mindiff && override_diff < ckpool.mindiff)
-				override_diff = ckpool.mindiff;
-			if (ckpool.maxdiff && override_diff > ckpool.maxdiff)
-				override_diff = ckpool.maxdiff;
+		if (override_diff) {
 			client->suggest_diff = override_diff;
 			/* Apply immediately for NiceHash compatibility */
 			client->diff = client->old_diff = override_diff;
 			LOGNOTICE("Client %s workername '%s' matched pattern '%s', applied difficulty %"PRId64,
 				  client->identity, client->workername, pattern, override_diff);
-			break;  /* Use first matching pattern */
 		}
 	}
 
@@ -7576,7 +7596,7 @@ static bool parse_authorise(stratum_instance_t *client, yyjson_mut_val *params_v
 			goto out;
 		}
 	}
-	/* Three-way solo auth gate (decision D2): a real address-based user
+	/* Three-way solo auth gate: a real address-based user
 	 * or a pool-fallback user (username classified in generate_user() as
 	 * not address-shaped) is authorized. The remaining case -- solo,
 	 * neither btcaddress nor pool_fallback -- only happens when the
@@ -7639,6 +7659,23 @@ out:
 }
 
 /* Needs to be entered with client holding a ref count. */
+#ifdef HAVE_SV2
+/* Round a difficulty up to the int64_t client difficulty is carried as,
+ * returning 0 for anything not usable. Bounded because a double to int64_t
+ * conversion that overflows raises FE_INVALID, which is fatal here, and SV2
+ * difficulty can be derived from a client supplied max_target. Matches the
+ * 1e18 bound suggest_diff() applies to the SV1 side. */
+static int64_t sane_diff_int64(const double diff)
+{
+	if (unlikely(!isfinite(diff) || diff < 1.0))
+		return 0;
+	if (unlikely(diff > 1e18))
+		return (int64_t)1e18;
+	return (int64_t)(diff + 0.999999);
+}
+
+#endif
+
 static void stratum_send_diff(sdata_t *sdata, const stratum_instance_t *client)
 {
 	yyjson_mut_doc *doc;
@@ -7646,7 +7683,16 @@ static void stratum_send_diff(sdata_t *sdata, const stratum_instance_t *client)
 #ifdef HAVE_SV2
 	/* Virtual SV2 sessions have no connector socket — send SetTarget */
 	if (client->sv2) {
-		sv2_strat_set_instance_diff(client->id, (double)client->diff);
+		int64_t applied;
+
+		/* The channel's difficulty floor or max_target may raise the
+		 * diff, and the pool maxdiff may lower it. Track what the
+		 * channel advertises since vardiff only runs on shares whose
+		 * job diff matches client->diff. */
+		applied = sane_diff_int64(sv2_strat_set_instance_diff(client->id,
+								     (double)client->diff));
+		if (applied > 0 && applied != client->diff)
+			((stratum_instance_t *)client)->diff = applied;
 		return;
 	}
 #endif
@@ -7879,42 +7925,26 @@ downstream_block(sdata_t *sdata, yyjson_mut_doc *val, const int cblen,
 }
 
 #ifdef HAVE_CAPNP
-/* Submit a solved IPC-templated block via the mining interface. The coinbase
- * must be witness-serialised (marker+flag + coinbase witness reserved value);
- * the server reconstructs and validates the full block. Returns true if
- * accepted. */
-static bool ipc_submit_block(const workbase_t *wb, const uchar *data, const char *coinbase,
-			     const int cblen, const uint32_t ntime32)
+/* Serialise the coinbase the way the block carries it. BIP141 only permits
+ * the coinbase to carry a witness when the block has a witness commitment;
+ * without one the coinbase must be serialised legacy or the block is rejected.
+ * generate_coinbase only emits the commitment when insert_witness is set, so
+ * mirror that here instead of always segwit-serialising. Any block containing
+ * a single segwit transaction forces a commitment, so the legacy form is only
+ * used on a witness-free block, in practice regtest. The coinbase passed in is
+ * already in legacy form (version || vin || vout || locktime). Returns a
+ * ckalloced buffer and stores its length in *len. */
+static uchar *ipc_block_coinbase(const workbase_t *wb, const char *coinbase, const int cblen,
+				 int *len)
 {
-	unsigned char *wcb;
-	uint32_t version, nonce;
-	int wl, accepted = 0;
+	uchar *wcb = ckalloc(cblen + 40);
+	int wl = 0;
 
-	/* A real coinbase is well over 60 bytes; guard the tx version(4) +
-	 * body(cblen-8) + locktime(4) arithmetic below against a degenerate
-	 * length. */
-	if (unlikely(!wb->tmpl || cblen < 12))
-		return false;
-	memcpy(&version, data, 4);
-	memcpy(&nonce, data + 76, 4);
-
-	/* BIP141 only permits the coinbase to carry a witness when the block
-	 * has a witness commitment; without one the coinbase must be serialised
-	 * legacy or the block is rejected. generate_coinbase only emits the
-	 * commitment when insert_witness is set, so mirror that here instead of
-	 * always segwit-serialising. Any block containing a single segwit
-	 * transaction forces a commitment, so this is only reached on a
-	 * witness-free block, in practice regtest. The coinbase is already in
-	 * legacy form (version || vin || vout || locktime) so submit it as is. */
 	if (unlikely(!wb->insert_witness)) {
-		if (mining_ipc_submit_solution(wb->tmpl, version, ntime32, nonce,
-					       (const unsigned char *)coinbase,
-					       (size_t)cblen, &accepted))
-			accepted = 0;
-		return accepted;
+		memcpy(wcb, coinbase, cblen);
+		*len = cblen;
+		return wcb;
 	}
-
-	wcb = ckalloc(cblen + 40);
 	memcpy(wcb, coinbase, 4);			/* tx version */
 	wl = 4;
 	wcb[wl++] = 0x00; wcb[wl++] = 0x01;		/* segwit marker + flag */
@@ -7926,11 +7956,90 @@ static bool ipc_submit_block(const workbase_t *wb, const uchar *data, const char
 	wl += 32;
 	memcpy(wcb + wl, coinbase + cblen - 4, 4);	/* lock time */
 	wl += 4;
+	*len = wl;
+	return wcb;
+}
 
-	if (mining_ipc_submit_solution(wb->tmpl, version, ntime32, nonce, wcb, wl, &accepted))
+/* Submit a solved IPC-templated block via the mining interface; the server
+ * reconstructs and validates the full block. Returns true if accepted. Sets
+ * *duplicate when bitcoind already has this exact block, such as from a
+ * replayed share, which must not be retried or reported as a new solve. */
+static bool ipc_submit_block(const workbase_t *wb, const uchar *data, const char *coinbase,
+			     const int cblen, const uint32_t ntime32, bool *duplicate)
+{
+	char reason[128] = {}, debug[256] = {};
+	uint32_t version, nonce;
+	int wl, accepted = 0;
+	uchar *wcb;
+
+	/* A real coinbase is well over 60 bytes; guard the tx version(4) +
+	 * body(cblen-8) + locktime(4) arithmetic against a degenerate length. */
+	if (unlikely(!wb->tmpl || cblen < 12))
+		return false;
+	memcpy(&version, data, 4);
+	memcpy(&nonce, data + 76, 4);
+
+	wcb = ipc_block_coinbase(wb, coinbase, cblen, &wl);
+	if (mining_ipc_submit_solution(wb->tmpl, version, ntime32, nonce, wcb, wl, &accepted,
+				       reason, sizeof(reason), debug, sizeof(debug))) {
+		LOGWARNING("Failed to submit block %d on the mining IPC", wb->height);
 		accepted = 0;
-	free(wcb);
+	} else if (!accepted) {
+		LOGWARNING("Mining IPC rejected block %d: %s %s", wb->height, reason, debug);
+		*duplicate = !strcmp(reason, "duplicate");
+	}
+	dealloc(wcb);
 	return accepted;
+}
+
+/* Fall back to submitting an IPC-templated block over RPC, so a solve never
+ * depends on the mining IPC alone. The template's own block supplies the
+ * transactions; its header and coinbase are replaced by ours. Returns true if
+ * accepted. */
+static bool ipc_rpc_submit_block(const workbase_t *wb, const uchar *data, const char *coinbase,
+				 const int cblen, const uchar *flip32)
+{
+	const uint8_t *p, *end;
+	uchar *tblock = NULL, *wcb;
+	size_t tlen, cbtxlen, rest;
+	char *gbt_block, *hex;
+	uint64_t txns;
+	int wl;
+
+	if (unlikely(!wb->tmpl || cblen < 12))
+		return false;
+	if (mining_ipc_template_block(wb->tmpl, &tblock, &tlen)) {
+		LOGWARNING("Failed to fetch template block %d to submit over RPC", wb->height);
+		return false;
+	}
+	/* Skip the template's header, transaction count and its own coinbase */
+	p = tblock + 80;
+	end = tblock + tlen;
+	if (tlen <= 80 || !sv2_read_compact_size(&p, end, &txns) || !txns ||
+	    !sv2_bitcoin_tx_parse(p, end - p, &cbtxlen, NULL, NULL)) {
+		LOGWARNING("Failed to parse template block %d to submit over RPC", wb->height);
+		mining_ipc_block_free(tblock);
+		return false;
+	}
+	p += cbtxlen;
+	rest = end - p;
+
+	wcb = ipc_block_coinbase(wb, coinbase, cblen, &wl);
+	/* Header and transaction count, our coinbase, then the transactions */
+	gbt_block = ckalloc((80 + 9 + wl + rest) * 2 + 1);
+	hex = gbt_block;
+	__bin2hex(hex, data, 80);
+	hex += 160;
+	__bin2hex(hex, tblock + 80, (p - cbtxlen) - (tblock + 80));
+	hex += strlen(hex);
+	__bin2hex(hex, wcb, wl);
+	hex += wl * 2;
+	__bin2hex(hex, p, rest);
+	dealloc(wcb);
+	mining_ipc_block_free(tblock);
+
+	LOGWARNING("Submitting block %d over RPC", wb->height);
+	return local_block_submit(gbt_block, flip32, wb->height);
 }
 #endif
 
@@ -7961,7 +8070,8 @@ test_blocksolve(const stratum_instance_t *client, const workbase_t *wb, const uc
 	 * callers range check ntime as well but only after this is reached, and
 	 * only to report the share level error, so gate it here where every
 	 * submission path converges. */
-	if (unlikely(ntime32 < wb->ntime32 || ntime32 > wb->ntime32 + 7000)) {
+	/* Not before it nor more than 7000s after, measured so as not to wrap */
+	if (unlikely((uint32_t)(ntime32 - wb->ntime32) > 7000)) {
 		LOGWARNING("Not submitting block solve with out of range ntime %u vs workbase %u !",
 			   ntime32, wb->ntime32);
 		return;
@@ -8056,9 +8166,13 @@ test_blocksolve(const stratum_instance_t *client, const workbase_t *wb, const uc
 	/* Submit block locally after sending it to remote locations avoiding
 	 * the delay of local verification */
 #ifdef HAVE_CAPNP
-	if (wb->ipc)
-		ret = ipc_submit_block(wb, data, coinbase, cblen, ntime32);
-	else
+	if (wb->ipc) {
+		bool duplicate = false;
+
+		ret = ipc_submit_block(wb, data, coinbase, cblen, ntime32, &duplicate);
+		if (!ret && !duplicate)
+			ret = ipc_rpc_submit_block(wb, data, coinbase, cblen, flip32);
+	} else
 #endif
 		ret = local_block_submit(gbt_block, flip32, wb->height);
 	if (ret)
@@ -8073,7 +8187,7 @@ test_blocksolve(const stratum_instance_t *client, const workbase_t *wb, const uc
  * actually given for this workbase, or NULL if the pool does not have one.
  *
  * In solo mode every authorised client has a userwb generated for it
- * (address users, and pool-fallback users per decision D2) before it can
+ * (address users, and pool-fallback users) before it can
  * receive work, and clear_userwb() frees a userwb only when its workbase is
  * freed -- so a missing userwb for a live workbase should not happen, and
  * has not: `missing userwb` occurs 0 times in 77,067 lines of production log.
@@ -8222,41 +8336,27 @@ static double submission_diff(sdata_t *sdata, const stratum_instance_t *client, 
 #include "sv2_jd.h"
 #include "connector.h"
 
-/* Round a difficulty up to the int64_t client difficulty is carried as,
- * returning 0 for anything not usable. Bounded because a double to int64_t
- * conversion that overflows raises FE_INVALID, which is fatal here, and SV2
- * difficulty can be derived from a client supplied max_target. Matches the
- * 1e18 bound suggest_diff() applies to the SV1 side. */
-static int64_t sane_diff_int64(const double diff)
-{
-	if (unlikely(!isfinite(diff) || diff < 1.0))
-		return 0;
-	if (unlikely(diff > 1e18))
-		return (int64_t)1e18;
-	return (int64_t)(diff + 0.999999);
-}
-
-bool stratifier_sv2_snapshot_work(struct sv2_work_snap *out, int64_t instance_id)
+/* Copy what every SV2 channel's work has in common from the current workbase,
+ * with the pool's own coinb2, keeping a reference to the workbase in *wbref
+ * for stratifier_sv2_user_work() until stratifier_sv2_put_base(). Taking this
+ * once for a whole broadcast saves locking the workbase for every channel. */
+bool stratifier_sv2_get_base(struct sv2_work_snap *out, void **wbref)
 {
 	sdata_t *sdata = ckpool.sdata;
-	workbase_t *wb = NULL;
-	stratum_instance_t *client = NULL;
-	bool ok = false;
-	int i, cb2len;
-	uchar *coinb2bin;
+	workbase_t *wb;
+	int i;
 
+	*wbref = NULL;
 	if (!out || !sdata)
 		return false;
 	memset(out, 0, sizeof(*out));
 
-	if (instance_id)
-		client = ref_instance_by_id(sdata, instance_id);
-
 	ck_wlock(&sdata->workbase_lock);
 	wb = sdata->current_workbase;
-	if (!wb || wb->coinb1len > (int)sizeof(out->coinb1)) {
+	if (!wb || wb->coinb1len > (int)sizeof(out->coinb1) ||
+	    wb->coinb2len > (int)sizeof(out->coinb2)) {
 		ck_wunlock(&sdata->workbase_lock);
-		goto out_client;
+		return false;
 	}
 	wb->readcount++;
 	out->wb_id = wb->id;
@@ -8280,6 +8380,8 @@ bool stratifier_sv2_snapshot_work(struct sv2_work_snap *out, int64_t instance_id
 	flip_32(out->prevhash, wb->headerbin + 4);
 	memcpy(out->coinb1, wb->coinb1bin, wb->coinb1len);
 	out->coinb1len = wb->coinb1len;
+	memcpy(out->coinb2, wb->coinb2bin, wb->coinb2len);
+	out->coinb2len = wb->coinb2len;
 	out->enonce1varlen = wb->enonce1varlen;
 	out->enonce2varlen = wb->enonce2varlen;
 	out->merkles = wb->merkles;
@@ -8288,36 +8390,142 @@ bool stratifier_sv2_snapshot_work(struct sv2_work_snap *out, int64_t instance_id
 	for (i = 0; i < out->merkles; i++)
 		memcpy(out->merklebin[i], wb->merklebin[i], 32);
 	ck_wunlock(&sdata->workbase_lock);
+	*wbref = wb;
+	return true;
+}
 
-	if (client) {
-		ck_wlock(&sdata->instance_lock);
-		/* Ensure solo per-user coinb2 exists for this workbase */
-		if (ckpool.btcsolo && client->user_instance &&
-		    client->user_instance->btcaddress)
-			__generate_userwb(sdata, wb, client->user_instance);
-		coinb2bin = __user_coinb2(client, wb, &cb2len);
-		/* NULL means no per-user coinbase exists for this workbase.
-		 * Leave ok false rather than sending the client work the pool
-		 * cannot validate a share against. */
-		if (coinb2bin && cb2len <= (int)sizeof(out->coinb2)) {
-			memcpy(out->coinb2, coinb2bin, cb2len);
-			out->coinb2len = cb2len;
-			ok = true;
-		}
-		ck_wunlock(&sdata->instance_lock);
-	} else {
-		ck_rlock(&sdata->workbase_lock);
-		if (wb->coinb2len <= (int)sizeof(out->coinb2)) {
-			memcpy(out->coinb2, wb->coinb2bin, wb->coinb2len);
-			out->coinb2len = wb->coinb2len;
-			ok = true;
-		}
-		ck_runlock(&sdata->workbase_lock);
+void stratifier_sv2_put_base(void *wbref)
+{
+	if (wbref)
+		put_workbase(ckpool.sdata, wbref);
+}
+
+/* Caller holds instance_lock. Copy client's coinb2 for wb and its enonce1,
+ * returning false if its solo user's coinb2 hasn't been generated yet. */
+static bool __sv2_user_coinb2(const stratum_instance_t *client, const workbase_t *wb,
+			      struct sv2_work_snap *snap, uchar *enonce1, const bool generated)
+{
+	struct userwb *userwb;
+	uchar *coinb2bin;
+	int64_t id = wb->id;
+	int cb2len;
+
+	if (!generated && ckpool.btcsolo && client->user_instance &&
+	    client->user_instance->btcaddress) {
+		HASH_FIND_I64(client->user_instance->userwbs, &id, userwb);
+		if (!userwb)
+			return false;
 	}
-	put_workbase(sdata, wb);
-out_client:
-	if (client)
-		dec_instance_ref(sdata, client);
+	coinb2bin = __user_coinb2(client, wb, &cb2len);
+	/* NULL means no per-user coinbase exists for this workbase. Refuse
+	 * rather than send the client work the pool cannot validate a share
+	 * against. */
+	if (coinb2bin && cb2len <= (int)sizeof(snap->coinb2)) {
+		memcpy(snap->coinb2, coinb2bin, cb2len);
+		snap->coinb2len = cb2len;
+	} else
+		snap->coinb2len = -1;
+	memcpy(enonce1, client->enonce1bin, sizeof(client->enonce1bin));
+	return true;
+}
+
+/*
+ * Fill in snap, a copy of the base from stratifier_sv2_get_base(), for one
+ * SV2 session: its solo user's coinb2, and if merkle_root is given, the merkle
+ * root of its coinbase with its enonce1 and a zero enonce2. Usually only takes
+ * instance_lock for reading, needing to write only to generate a solo user's
+ * coinb2 for this workbase the first time.
+ */
+bool stratifier_sv2_user_work(void *wbref, int64_t instance_id, struct sv2_work_snap *snap,
+			      uint8_t merkle_root[32])
+{
+	sdata_t *sdata = ckpool.sdata;
+	stratum_instance_t *client;
+	workbase_t *wb = wbref;
+	uchar enonce1[sizeof(client->enonce1bin)];
+	bool found = false, done = false;
+
+	if (!sdata || !wb)
+		return false;
+	ck_rlock(&sdata->instance_lock);
+	client = __instance_by_id(sdata, instance_id);
+	if (client && !client->dropped) {
+		found = true;
+		done = __sv2_user_coinb2(client, wb, snap, enonce1, false);
+	}
+	ck_runlock(&sdata->instance_lock);
+	if (found && !done) {
+		ck_wlock(&sdata->instance_lock);
+		client = __instance_by_id(sdata, instance_id);
+		if (client && !client->dropped) {
+			if (client->user_instance)
+				__generate_userwb(sdata, wb, client->user_instance);
+			__sv2_user_coinb2(client, wb, snap, enonce1, true);
+		} else
+			found = false;
+		ck_wunlock(&sdata->instance_lock);
+	}
+	if (snap->coinb2len < 0)
+		return false;
+	/* A solo pool's own coinb2 pays the pool address, never a miner */
+	if (!found && ckpool.btcsolo)
+		return false;
+	/* A session that has gone gets nothing, as the pool's own coinb2 would
+	 * leave out its solo payout */
+	if (!found && instance_id)
+		return false;
+	/* Without a session, the pool's own coinb2 serves, but there's no
+	 * enonce1 for a merkle root */
+	if (!merkle_root)
+		return true;
+	if (!found)
+		return false;
+	{
+		unsigned char root[32], merkle_sha[64], *coinbase;
+		int cblen, i, en1len = snap->enonce1varlen;
+
+		if (en1len < 1)
+			en1len = 4;
+		coinbase = alloca(snap->coinb1len + en1len + snap->enonce2varlen + snap->coinb2len);
+		memcpy(coinbase, snap->coinb1, snap->coinb1len);
+		cblen = snap->coinb1len;
+		memcpy(coinbase + cblen, enonce1, en1len);
+		cblen += en1len;
+		memset(coinbase + cblen, 0, snap->enonce2varlen);
+		cblen += snap->enonce2varlen;
+		memcpy(coinbase + cblen, snap->coinb2, snap->coinb2len);
+		cblen += snap->coinb2len;
+
+		gen_hash(coinbase, root, cblen);
+		memcpy(merkle_sha, root, 32);
+		for (i = 0; i < snap->merkles; i++) {
+			memcpy(merkle_sha + 32, snap->merklebin[i], 32);
+			gen_hash(merkle_sha, root, 64);
+			memcpy(merkle_sha, root, 32);
+		}
+		/* Raw SHA256d output is already header byte order, which is what
+		 * SV2 NewMiningJob.merkle_root expects. Unlike the v1 share path we
+		 * are not inserting into the word-swapped headerbin, so no flip_32. */
+		memcpy(merkle_root, merkle_sha, 32);
+	}
+	return true;
+}
+
+bool stratifier_sv2_snapshot_work(struct sv2_work_snap *out, int64_t instance_id)
+{
+	void *wbref;
+	bool ok;
+
+	if (!stratifier_sv2_get_base(out, &wbref))
+		return false;
+	/* The base carries the pool's own coinb2, which in solo pays the pool
+	 * address rather than any miner */
+	if (!instance_id && ckpool.btcsolo) {
+		stratifier_sv2_put_base(wbref);
+		return false;
+	}
+	ok = !instance_id || stratifier_sv2_user_work(wbref, instance_id, out, NULL);
+	stratifier_sv2_put_base(wbref);
 	return ok;
 }
 
@@ -8342,10 +8550,110 @@ bool stratifier_sv2_alloc_enonce1(uint8_t *out, int len)
 	return true;
 }
 
+bool stratifier_user_address(const char *username, bool *script, bool *segwit)
+{
+	sdata_t *sdata = ckpool.sdata;
+	user_instance_t *user;
+	bool ret = false;
+
+	ck_rlock(&sdata->instance_lock);
+	HASH_FIND_STR(sdata->user_instances, username, user);
+	if (user && user->btcaddress) {
+		*script = user->script;
+		*segwit = false;	/* BCH has no segwit outputs */
+		ret = true;
+	}
+	ck_runlock(&sdata->instance_lock);
+
+	return ret;
+}
+
+bool stratifier_sv2_identity_resolved(const char *user_identity)
+{
+	bool script, segwit;
+	char username[128];
+
+	/* Same account as generate_user() takes from a workername */
+	snprintf(username, sizeof(username), "%.*s",
+		 (int)strcspn(user_identity, "._"), user_identity);
+	return stratifier_user_address(username, &script, &segwit) ||
+	       generator_addr_resolved(username);
+}
+
+/*
+ * The V1 per-miner difficulty floors an SV2 channel gets, from what the
+ * connection and the channel carry instead of the V1 subscribe and authorise:
+ * the useragent_diff table matched against useragent, built from the
+ * SetupConnection strings, else mindiff_overrides matched against the worker
+ * name in user_identity, then a d= request taken from user_identity in place
+ * of the password, already removed from it. As in V1 a useragent match is a
+ * rental floor and skips the worker name, and a d= request replaces either,
+ * clamped as apply_password_diff() clamps it: raised to mindiff, raised to a
+ * rental floor, capped at maxdiff. A d= request pins the difficulty and sets
+ * *pinned. Returns the floor clamped to [mindiff, maxdiff], or 0 when nothing
+ * applies. SV2 has no suggest_difficulty.
+ */
+int64_t stratifier_sv2_miner_floor(const char *useragent, const char *user_identity,
+				   int64_t requested_diff, bool *pinned)
+{
+	const char *pattern = NULL;
+	int64_t diff, rental;
+
+	*pinned = false;
+	diff = rental = useragent_diff_match(useragent, &pattern);
+	if (diff) {
+		LOGNOTICE("SV2 useragent_diff pattern '%s' matched useragent '%s' for user %s, difficulty floor %"PRId64,
+			  pattern, useragent, user_identity, diff);
+	} else {
+		diff = workername_diff_match(user_identity, &pattern);
+		if (diff) {
+			LOGNOTICE("SV2 user %s matched pattern '%s', difficulty floor %"PRId64,
+				  user_identity, pattern, diff);
+		}
+	}
+	if (requested_diff > 0) {
+		diff = requested_diff;
+		if (ckpool.mindiff && diff < ckpool.mindiff)
+			diff = ckpool.mindiff;
+		if (rental && diff < rental)
+			diff = rental;
+		if (ckpool.maxdiff && diff > ckpool.maxdiff)
+			diff = ckpool.maxdiff;
+		*pinned = true;
+		if (diff == requested_diff)
+			LOGNOTICE("SV2 user %s set difficulty to %"PRId64" via d= (pinned)",
+				  user_identity, diff);
+		else
+			LOGNOTICE("SV2 user %s set difficulty to %"PRId64" via d= (pinned, requested %"PRId64")",
+				  user_identity, diff, requested_diff);
+	}
+	return diff;
+}
+
+/* Vardiff floors a session at suggest_diff, as it does an SV1 client, so it
+ * carries the channel's floor: the miner's own floor when it has one, else a
+ * highdiff port's floor, set when the instance was added. As in V1 a
+ * per-miner floor replaces the highdiff floor even when it is lower. Vardiff
+ * can then lower the session back to the floor but no further. A d= request
+ * pins the session instead, as apply_password_diff() pins a V1 client: its
+ * suggest_diff carries the pinned difficulty and vardiff leaves it alone. */
+static void sv2_session_floor(stratum_instance_t *client, const int64_t floor,
+			      const bool pinned)
+{
+	if (floor <= 0)
+		return;
+	client->suggest_diff = floor;
+	if (pinned)
+		client->pinned_diff = true;
+	else
+		client->base_suggest_diff = floor;
+}
+
 bool stratifier_sv2_open_session(int64_t connector_id, uint32_t channel_id,
 				 const char *user_identity, const char *address,
 				 int server, const uint8_t *enonce1, int enonce1_len,
-				 double diff, int64_t *out_instance_id)
+				 double diff, int64_t floor, bool pinned,
+				 int64_t *out_instance_id)
 {
 	sdata_t *sdata = ckpool.sdata;
 	stratum_instance_t *client;
@@ -8353,7 +8661,7 @@ bool stratifier_sv2_open_session(int64_t connector_id, uint32_t channel_id,
 	int64_t id;
 	bool ret = false;
 
-	if (!sdata || !user_identity || !out_instance_id || enonce1_len < 1 ||
+	if (!sdata || workername_error(user_identity) || !out_instance_id || enonce1_len < 1 ||
 	    enonce1_len > 16)
 		return false;
 
@@ -8369,6 +8677,7 @@ bool stratifier_sv2_open_session(int64_t connector_id, uint32_t channel_id,
 	client->subscribed = true;
 	client->sv2 = true;
 	client->useragent = strdup("sv2");
+	sv2_session_floor(client, floor, pinned);
 	/* Round up so advertised target (from double diff) is never stricter
 	 * than the integer share threshold. */
 	client->diff = client->old_diff = sane_diff_int64(diff);
@@ -8427,7 +8736,11 @@ bool stratifier_sv2_open_session(int64_t connector_id, uint32_t channel_id,
 	return ret;
 }
 
-void stratifier_sv2_close_session(int64_t instance_id)
+/* The connector drops an SV2 connection under its own client id, which no
+ * session here has, so the reason it dropped for arrives with the close of
+ * each of the connection's sessions instead. DR_OTHER records nothing, leaving
+ * any reason the stratifier recorded first, as record_drop_reason() does. */
+void stratifier_sv2_close_session(int64_t instance_id, int reason)
 {
 	sdata_t *sdata = ckpool.sdata;
 	stratum_instance_t *client;
@@ -8437,6 +8750,8 @@ void stratifier_sv2_close_session(int64_t instance_id)
 	client = ref_instance_by_id(sdata, instance_id);
 	if (!client)
 		return;
+	if (reason != DR_OTHER)
+		record_drop_reason(client, reason, 0);
 	client->dropped = true;
 	dec_instance_ref(sdata, client);
 	sv2_strat_clear_instance(instance_id);
@@ -8503,48 +8818,48 @@ bool stratifier_sv2_tip_for_jd(uint32_t *version_out, uint32_t *ntime_out,
 	return true;
 }
 
+bool stratifier_sv2_custom_tip(uint8_t prev[32], uint32_t *nbits,
+				uint32_t *mintime, int *height, int64_t *wb_id)
+{
+	sdata_t *sdata = ckpool.sdata;
+	workbase_t *wb;
+	uint8_t wire[80];
+	uint32_t bits;
+	bool ok = false;
+
+	if (!sdata)
+		return false;
+	ck_rlock(&sdata->workbase_lock);
+	wb = sdata->current_workbase;
+	if (wb && wb->mintime) {
+		flip_80(wire, wb->headerbin);
+		memcpy(prev, wire + 4, 32);
+		memcpy(&bits, wire + 72, 4);
+		*nbits = le32toh(bits);
+		*mintime = wb->mintime;
+		*height = wb->height;
+		*wb_id = wb->id;
+		ok = true;
+	}
+	ck_runlock(&sdata->workbase_lock);
+	return ok;
+}
+
 bool stratifier_sv2_merkle_root(int64_t instance_id, uint8_t merkle_root_le[32],
 				int64_t *wb_id_out, uint32_t *version_out,
 				uint32_t *ntime_out, uint32_t *nbits_out,
 				uint8_t prevhash_out[32])
 {
 	struct sv2_work_snap snap;
-	unsigned char merkle_root[32], merkle_sha[64], *coinbase;
-	stratum_instance_t *client;
-	sdata_t *sdata = ckpool.sdata;
-	int cblen, i, en1len;
-	uint32_t *data32, *swap32;
+	void *wbref;
+	bool ok;
 
-	if (!stratifier_sv2_snapshot_work(&snap, instance_id))
+	if (!stratifier_sv2_get_base(&snap, &wbref))
 		return false;
-	client = ref_instance_by_id(sdata, instance_id);
-	if (!client)
+	ok = stratifier_sv2_user_work(wbref, instance_id, &snap, merkle_root_le);
+	stratifier_sv2_put_base(wbref);
+	if (!ok)
 		return false;
-	en1len = snap.enonce1varlen;
-	if (en1len < 1)
-		en1len = 4;
-
-	coinbase = alloca(snap.coinb1len + en1len + snap.enonce2varlen + snap.coinb2len);
-	memcpy(coinbase, snap.coinb1, snap.coinb1len);
-	cblen = snap.coinb1len;
-	memcpy(coinbase + cblen, client->enonce1bin, en1len);
-	cblen += en1len;
-	memset(coinbase + cblen, 0, snap.enonce2varlen);
-	cblen += snap.enonce2varlen;
-	memcpy(coinbase + cblen, snap.coinb2, snap.coinb2len);
-	cblen += snap.coinb2len;
-
-	gen_hash(coinbase, merkle_root, cblen);
-	memcpy(merkle_sha, merkle_root, 32);
-	for (i = 0; i < snap.merkles; i++) {
-		memcpy(merkle_sha + 32, snap.merklebin[i], 32);
-		gen_hash(merkle_sha, merkle_root, 64);
-		memcpy(merkle_sha, merkle_root, 32);
-	}
-	data32 = (uint32_t *)merkle_sha;
-	swap32 = (uint32_t *)merkle_root_le;
-	flip_32(swap32, data32);
-
 	if (wb_id_out)
 		*wb_id_out = snap.wb_id;
 	if (version_out)
@@ -8555,8 +8870,6 @@ bool stratifier_sv2_merkle_root(int64_t instance_id, uint8_t merkle_root_le[32],
 		*nbits_out = snap.nbits;
 	if (prevhash_out)
 		memcpy(prevhash_out, snap.prevhash, 32);
-
-	dec_instance_ref(sdata, client);
 	return true;
 }
 
@@ -8566,7 +8879,7 @@ static void check_best_diff(sdata_t *sdata, user_instance_t *user, worker_instan
 
 bool stratifier_sv2_submit_share(int64_t instance_id, int64_t workbase_id,
 				 uint32_t ntime, uint32_t nonce, uint32_t version,
-				 const char *nonce2hex_in,
+				 const char *nonce2hex_in, double job_diff,
 				 char *errbuf, size_t errbufsz, double *sdiff_out)
 {
 	sdata_t *sdata = ckpool.sdata;
@@ -8670,7 +8983,9 @@ bool stratifier_sv2_submit_share(int64_t instance_id, int64_t workbase_id,
 		dec_instance_ref(sdata, client);
 		return false;
 	}
-	if (ntime < wb->ntime32 || ntime > wb->ntime32 + 7000) {
+	/* Compared as a difference, so a work time near the end of the range
+	 * can't wrap and let any time through */
+	if ((uint32_t)(ntime - wb->ntime32) > 7000) {
 		snprintf(errbuf, errbufsz, "invalid-ntime");
 		account_reject(client, client->diff, RB_NTIME, "invalid-ntime");
 		put_workbase(sdata, wb);
@@ -8678,11 +8993,8 @@ bool stratifier_sv2_submit_share(int64_t instance_id, int64_t workbase_id,
 		return false;
 	}
 
-	/* Accept min(new,old) until workbase advances past retarget (SV1 parity). */
-	diff = client->diff;
-	if (workbase_id && workbase_id < client->diff_change_job_id &&
-	    client->old_diff > 0)
-		diff = MIN(diff, (double)client->old_diff);
+	/* SV2 active jobs retain their advertised difficulty across retargets. */
+	diff = job_diff;
 	if (sdiff >= diff) {
 		if (new_share(sdata, hash, workbase_id)) {
 			result = true;
@@ -8744,8 +9056,23 @@ double stratifier_sv2_network_diff(void)
 	return nd;
 }
 
+/* Queued custom work keeps its own coinbase, but not permission to credit a
+ * previous tip. Same-tip template refreshes remain valid, as for pool shares. */
+static bool sv2_custom_job_current(sdata_t *sdata, int64_t workbase_id)
+{
+	bool current;
+
+	if (!sdata || workbase_id <= 0)
+		return false;
+	ck_rlock(&sdata->workbase_lock);
+	current = sdata->current_workbase && workbase_id >= sdata->blockchange_id &&
+		workbase_id <= sdata->current_workbase->id;
+	ck_runlock(&sdata->workbase_lock);
+	return current;
+}
+
 bool stratifier_sv2_account_share(int64_t instance_id, int64_t workbase_id,
-				  const unsigned char hash[32], double sdiff,
+				  const unsigned char hash[32], double sdiff, double job_diff,
 				  char *errbuf, size_t errbufsz,
 				  bool *network_diff_met)
 {
@@ -8769,6 +9096,13 @@ bool stratifier_sv2_account_share(int64_t instance_id, int64_t workbase_id,
 		}
 		return false;
 	}
+	if (!sv2_custom_job_current(sdata, workbase_id)) {
+		if (errbuf && errbufsz)
+			snprintf(errbuf, errbufsz, "stale-share");
+		account_reject(client, job_diff, RB_STALE, "stale-share");
+		dec_instance_ref(sdata, client);
+		return false;
+	}
 	/* client->best_diff is per-user-round state: a block found by another
 	 * user resets the pool-wide best but not this client's, so a share
 	 * below the client's old best can still be the new pool best. The
@@ -8783,15 +9117,7 @@ bool stratifier_sv2_account_share(int64_t instance_id, int64_t workbase_id,
 				user->username, worker->workername, client->identity, sdiff);
 		check_best_diff(sdata, user, worker, sdiff, client);
 	}
-	if (!wb_id) {
-		ck_rlock(&sdata->workbase_lock);
-		if (sdata->current_workbase)
-			wb_id = sdata->current_workbase->id;
-		ck_runlock(&sdata->workbase_lock);
-	}
-	diff = client->diff;
-	if (wb_id && wb_id < client->diff_change_job_id && client->old_diff > 0)
-		diff = MIN(diff, (double)client->old_diff);
+	diff = job_diff;
 	if (sdiff >= diff) {
 		if (new_share(sdata, hash, wb_id)) {
 			result = true;
@@ -8886,7 +9212,7 @@ bool stratifier_sv2_submit_block_bin(const unsigned char *block, size_t block_le
 			LOGWARNING("Block %d solved by %s accepted on SV2/JD",
 				   height, workername);
 		else
-			LOGWARNING("Block %d solved (SV2/JD) accepted", height);
+			LOGWARNING("Block %d solved by (unknown) accepted on SV2/JD", height);
 		LOGWARNING("SV2/JD block hash %s network_diff %.1f", blockhash, network_diff);
 		if (workername) {
 			yyjson_mut_doc *user_val, *worker_val;
@@ -9095,7 +9421,7 @@ static bool parse_submit(stratum_instance_t *client, yyjson_mut_val *params_val,
 		goto out;
 	}
 	ntime = yyjson_mut_get_str(yyjson_mut_arr_get(params_val, 3));
-	if (unlikely(!ntime || !strlen(ntime) || !validhex(ntime))) {
+	if (unlikely(!ntime || strlen(ntime) != 8 || !validhex(ntime))) {
 		err = SE_NO_NTIME;
 		goto out;
 	}
@@ -9232,7 +9558,7 @@ static bool parse_submit(stratum_instance_t *client, yyjson_mut_val *params_val,
 	}
 no_stale:
 	/* Ntime cannot be less, but allow forward ntime rolling up to max */
-	if (ntime32 < wb->ntime32 || ntime32 > wb->ntime32 + 7000) {
+	if ((uint32_t)(ntime32 - wb->ntime32) > 7000) {
 		err = SE_NTIME_INVALID;
 		goto out_put;
 	}
@@ -9784,7 +10110,10 @@ static void parse_method(sdata_t *sdata, stratum_instance_t *client,
 	if (unlikely(cmdmatch(method, "mining.passthrough"))) {
 		char buf[256];
 
-		if (!ckpool.passthroughserver[client->server] || ckpool.proxy || ckpool.node) {
+		/* A subclient inherits its passthrough's server, so it would
+		 * otherwise pass this as one itself */
+		if (subclient(client_id) || !ckpool.passthroughserver[client->server] ||
+		    ckpool.proxy || ckpool.node) {
 			LOGNOTICE("Dropping client %s %s trying to connect as passthrough on non passthrough server %d",
 				  client->identity, client->address, client->server);
 			connector_drop_reason(client, DR_ROLE_REFUSED);
@@ -9998,11 +10327,16 @@ static user_instance_t *generate_remote_user(const char *workername)
 	int len;
 
 	username = strsep(&base_username, "._");
+	/* Unlike generate_user(), which refuses a workername starting with a
+	 * separator, a remote workername that does keeps what follows it */
 	if (!username || !strlen(username))
 		username = base_username;
-	/* The username becomes a filename under logs/users/ so it must be
-	 * filtered as it is for directly connected clients in parse_authorise,
-	 * remembering the fallback above can leave separators in it. */
+	/* The username becomes a filename under logs/users/, so refuse an
+	 * empty one, any '/' and a leading '.', remembering the fallback above
+	 * can leave separators in it. That is all this path filters: a remote
+	 * workername is not checked by workername_error(), so control
+	 * characters and a leading '_' left by the fallback are not refused
+	 * here. */
 	if (unlikely(!username || !strlen(username))) {
 		LOGWARNING("Empty username from remote workername %s", workername);
 		return NULL;
@@ -10015,8 +10349,9 @@ static user_instance_t *generate_remote_user(const char *workername)
 	if (unlikely(len > 127))
 		username[127] = '\0';
 
-	/* Same identity split as generate_user(): a bare-spelled remote miner
-	 * must not land on a phantom account distinct from the prefixed one. */
+	/* Same canonical spelling as generate_user(): a bare-spelled remote
+	 * miner must not land on a phantom account distinct from the prefixed
+	 * one. */
 	canonicalise_username(username, canon_username, sizeof(canon_username));
 	username = canon_username;
 
@@ -11452,11 +11787,18 @@ static void *statsupdate(void __maybe_unused *arg)
 				 * (no dropidle / test_client), but instance dsps are
 				 * still exposed via getclient(s) — idle-decay like SV1.
 				 */
-				if (client->authorised) {
+				if (client->authorised && !client->dropped) {
 					per_tdiff = tvdiff(&now, &client->last_share);
 					if (per_tdiff > 60) {
 						decay_client(client, 0, &now);
 						idle_workers++;
+#ifdef HAVE_SV2
+						/* Close just this channel, as others on
+						 * its connection may still be working */
+						if (ckpool.dropidle && per_tdiff > ckpool.dropidle)
+							sv2_strat_close_idle(client->id);
+						else
+#endif
 						if (per_tdiff > 600)
 							client->idle = true;
 					}
@@ -12268,12 +12610,11 @@ static void *ipcnotify(void __maybe_unused *arg)
 	while (!ckpool.shutdown) {
 		mining_tip new_tip = {};
 		/* Wait for a tip change. A new block returns immediately; the
-		 * timeout (in seconds) only bounds how often we wake to notice a
-		 * dropped connection or a shutdown request. A short window also
-		 * means we are rarely blocked mid-request, since closing the
-		 * socket while a long waitTipChanged executes wedges bitcoind's
-		 * IPC server. */
-		int rc = mining_ipc_wait_tip_changed(ctx, tip.hash, 5.0, &new_tip);
+		 * 1 second timeout only bounds how often we wake to notice a
+		 * dropped connection or a shutdown request, so a shutdown waits
+		 * at most that long for this thread to disconnect cleanly rather
+		 * than closing the socket under an in-flight waitTipChanged. */
+		int rc = mining_ipc_wait_tip_changed(ctx, tip.hash, 1.0, &new_tip);
 
 		if (!rc) {
 			if (memcmp(new_tip.hash, tip.hash, 64)) {
@@ -12282,6 +12623,13 @@ static void *ipcnotify(void __maybe_unused *arg)
 					  new_tip.height);
 				tip = new_tip;
 			}
+			continue;
+		}
+		/* bitcoind is shutting down and returns at once on every call
+		 * until it drops the connection, so pace the retries instead of
+		 * spinning on it. */
+		if (rc == MINING_IPC_NO_TIP) {
+			cksleep_ms(1000);
 			continue;
 		}
 
@@ -12329,9 +12677,9 @@ void stratifier_shutdown_ipc(void)
 {
 	int waited = 0;
 
-	/* Bound the wait comfortably above the ipcnotify wait window (5s) so it
+	/* Bound the wait comfortably above the ipcnotify wait window (1s) so it
 	 * has time to notice the shutdown, break out and disconnect. */
-	while (ckpool.btc_mining_ctx && waited++ < 200)
+	while (ckpool.btc_mining_ctx && waited++ < 60)
 		cksleep_ms(50);
 }
 

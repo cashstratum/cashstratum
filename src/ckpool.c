@@ -1021,6 +1021,41 @@ yyjson_doc *yyjson_msg_result(const char *msg, yyjson_val **res_val, yyjson_val 
 
 /* Open the file in path, check if there is a pid in there that still exists
  * and if not, write the pid into that file. */
+/* Anyone else who can write to socket_dir can plant the SV2 keys kept there
+ * by default, link the pid files elsewhere, or replace the control sockets,
+ * and if it was made by someone else, as /tmp/<name> can be, they can do so
+ * whenever they like. */
+static void check_socket_dir(const bool must_exist)
+{
+	char *dir = strdup(ckpool.socket_dir);
+	size_t len = strlen(dir);
+	struct stat st;
+
+	/* Without the trailing slash, so a link is seen as one */
+	while (len > 1 && dir[len - 1] == '/')
+		dir[--len] = '\0';
+	if (lstat(dir, &st)) {
+		if (!must_exist && errno == ENOENT) {
+			free(dir);
+			return;
+		}
+		quit(1, "Failed to stat directory %s", dir);
+	}
+	if (!S_ISDIR(st.st_mode))
+		quit(1, "Socket directory %s is not a directory", dir);
+	/* A config test run by root, as an installer does, can't tell which
+	 * user the daemon will run as, so can't check the owner */
+	if ((must_exist || geteuid()) && st.st_uid != geteuid())
+		quit(1, "Socket directory %s is owned by uid %u, not this user's %u",
+		     dir, (unsigned)st.st_uid, (unsigned)geteuid());
+	if (!must_exist && !geteuid())
+		LOGWARNING("Socket directory %s is owned by uid %u; a start as that user will accept it, other users will not",
+			   dir, (unsigned)st.st_uid);
+	if ((st.st_mode & S_IWOTH) || ((st.st_mode & S_IWGRP) && st.st_gid != ckpool.gr_gid))
+		quit(1, "Socket directory %s is writable by other users", dir);
+	free(dir);
+}
+
 static bool write_pid(const char *path, proc_instance_t *pi, const pid_t pid, const pid_t oldpid)
 {
 	FILE *fp;
@@ -1030,10 +1065,16 @@ static bool write_pid(const char *path, proc_instance_t *pi, const pid_t pid, co
 		terminate_oldpid(pi, oldpid);
 	}
 
-	fp = fopen(path, "we");
-	if (!fp) {
-		LOGERR("Failed to open file %s", path);
-		return false;
+	{
+		int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0640);
+
+		fp = fd < 0 ? NULL : fdopen(fd, "w");
+		if (!fp) {
+			LOGERR("Failed to open file %s", path);
+			if (fd >= 0)
+				close(fd);
+			return false;
+		}
 	}
 	fprintf(fp, "%d", pid);
 	fclose(fp);
@@ -1055,6 +1096,9 @@ static void open_process_sock(const proc_instance_t *pi, unixsock_t *us)
 		quit(1, "Failed to open %s socket", pi->sockname);
 	if (chown(us->path, -1, ckpool.gr_gid))
 		quit(1, "Failed to set %s to group id %d", us->path, ckpool.gr_gid);
+	/* Only once it's the right group */
+	if (chmod(us->path, S_IRWXU | S_IRWXG))
+		quit(1, "Failed to give group id %d access to %s", ckpool.gr_gid, us->path);
 }
 
 static void create_process_unixsock(proc_instance_t *pi)
@@ -1409,6 +1453,7 @@ static void parse_proxies(yyjson_val *arr_val, const int arr_size)
 	ckpool.proxyauth = ckzalloc(sizeof(char *) * arr_size);
 	ckpool.proxypass = ckzalloc(sizeof(char *) * arr_size);
 	ckpool.proxyjds = ckzalloc(sizeof(char *) * arr_size);
+	ckpool.proxyjds_count = arr_size;
 	for (i = 0; i < arr_size; i++) {
 		val = yyjson_arr_get(arr_val, i);
 		json_get_configstring(&ckpool.proxyurl[i], val, "url");
@@ -1510,13 +1555,22 @@ static void free_sv2_urllist(char ***urls, int *nurls)
 
 /*
  * SV2 mining/JD *server* binds are allowed only in normal pool mode or
- * btcsolo. All proxy-family modes set ckpool.proxy (proxy, userproxy,
+ * btcsolo, plus SV2 mining (not JD) in plain passthrough mode, which
+ * terminates Noise locally and carries the decrypted frames to an upstream
+ * pool. All proxy-family modes set ckpool.proxy (proxy, userproxy,
  * passthrough, node, redirector). Upstream SV2 as a *client* (ckproxy) is
  * independent of this.
  */
-static bool sv2_server_listen_allowed(void)
+static bool sv2_passthrough_mode(void)
 {
-	return !ckpool.proxy;
+	return ckpool.passthrough && !ckpool.node && !ckpool.redirector;
+}
+
+static bool sv2_server_listen_allowed(const bool jd)
+{
+	if (!ckpool.proxy)
+		return true;
+	return !jd && sv2_passthrough_mode();
 }
 
 /* True if host means "all interfaces" for clash purposes. */
@@ -1593,9 +1647,9 @@ static void append_sv2_serverurls(char **urls, int nurl, bool jd, int defport)
 
 	if (!urls || nurl <= 0)
 		return;
-	if (!sv2_server_listen_allowed()) {
-		LOGWARNING("Not binding SV2 %s: server listen is pool/solo only",
-			   jd ? "Job Declaration" : "mining");
+	if (!sv2_server_listen_allowed(jd)) {
+		LOGWARNING("Not binding SV2 %s: server listen is pool/solo%s only",
+			   jd ? "Job Declaration" : "mining", jd ? "" : "/passthrough");
 		return;
 	}
 
@@ -1774,11 +1828,28 @@ static void parse_config(void)
 	yyjson_obj_get_int(&ckpool.nonce1length, json_conf, "nonce1length");
 	yyjson_obj_get_int(&ckpool.nonce2length, json_conf, "nonce2length");
 	yyjson_obj_get_int(&ckpool.update_interval, json_conf, "update_interval");
-	yyjson_obj_get_string(&vmask, json_conf, "version_mask");
-	if (vmask && strlen(vmask) && validhex(vmask))
-		sscanf(vmask, "%x", &ckpool.version_mask);
-	else
-		ckpool.version_mask = 0x1fffe000;
+	ckpool.version_mask = 0x1fffe000;
+	{
+		yyjson_val *ventry = yyjson_obj_get(json_conf, "version_mask");
+
+		if (ventry && !yyjson_is_null(ventry)) {
+			if (yyjson_is_str(ventry)) {
+				vmask = strdup(yyjson_get_str(ventry));
+				if (!parse_version_mask(vmask, &ckpool.version_mask)) {
+					ckpool.version_mask = 0x1fffe000;
+					LOGWARNING("Invalid version_mask \"%s\": expected 1 to 8 hex digits, "
+						   "using default 1fffe000", vmask);
+				}
+			} else if (yyjson_is_int(ventry) && !yyjson_get_sint(ventry)) {
+				/* A bare 0 is unambiguous. Any other number could be
+				 * read as decimal or as hex digits, so it is refused. */
+				ckpool.version_mask = 0;
+			} else {
+				LOGWARNING("Invalid version_mask (not a hex string), "
+					   "using default 1fffe000");
+			}
+		}
+	}
 	dealloc(vmask);
 
 	/* Default don't drop idle clients */
@@ -1926,22 +1997,26 @@ static void parse_config(void)
 	}
 	yyjson_obj_get_string(&ckpool.sv2_authority_key, json_conf, "sv2_authority_key");
 	yyjson_obj_get_string(&ckpool.sv2_static_key, json_conf, "sv2_static_key");
+	yyjson_obj_get_int(&ckpool.sv2_max_channels, json_conf, "sv2_max_channels");
+	yyjson_obj_get_int(&ckpool.sv2_max_source_channels, json_conf,
+			   "sv2_max_source_channels");
+	yyjson_obj_get_int(&ckpool.sv2_max_client_channels, json_conf,
+			   "sv2_max_client_channels");
 	/*
-	 * SV2 *server* listen (sv2url / sv2jdurl) is pool or btcsolo only.
-	 * Proxy, userproxy, passthrough, node, and redirector all set
-	 * ckpool.proxy — drop SV2 binds there (upstream SV2 client is separate).
+	 * SV2 mining listen (sv2url) is pool, btcsolo or passthrough only, and
+	 * SV2 Job Declaration listen (sv2jdurl) is pool or btcsolo only. Proxy,
+	 * userproxy, node and redirector drop their SV2 binds (the upstream SV2
+	 * client is separate).
 	 */
-	if (!sv2_server_listen_allowed()) {
-		if (ckpool.sv2urls) {
-			LOGWARNING("Ignoring sv2url: SV2 server listen is pool/solo only "
-				   "(not proxy/passthrough/node/redirector/userproxy)");
-			free_sv2_urllist(&ckpool.sv2url, &ckpool.sv2urls);
-		}
-		if (ckpool.sv2jdurls) {
-			LOGWARNING("Ignoring sv2jdurl: SV2 server listen is pool/solo only "
-				   "(not proxy/passthrough/node/redirector/userproxy)");
-			free_sv2_urllist(&ckpool.sv2jdurl, &ckpool.sv2jdurls);
-		}
+	if (ckpool.sv2urls && !sv2_server_listen_allowed(false)) {
+		LOGWARNING("Ignoring sv2url: SV2 server listen is pool/solo/passthrough only "
+			   "(not proxy/node/redirector/userproxy)");
+		free_sv2_urllist(&ckpool.sv2url, &ckpool.sv2urls);
+	}
+	if (ckpool.sv2jdurls && !sv2_server_listen_allowed(true)) {
+		LOGWARNING("Ignoring sv2jdurl: SV2 Job Declaration listen is pool/solo only "
+			   "(not proxy/passthrough/node/redirector/userproxy)");
+		free_sv2_urllist(&ckpool.sv2jdurl, &ckpool.sv2jdurls);
 	}
 #endif
 
@@ -2182,6 +2257,10 @@ static void report_config(void)
 	if (ckpool.sv2urls || ckpool.sv2jdurls) {
 		printf("sv2_authority_key = %s\n", ckpool.sv2_authority_key);
 		printf("sv2_static_key = %s\n", ckpool.sv2_static_key);
+		/* 0 = default */
+		printf("sv2_max_channels = %d\n", ckpool.sv2_max_channels);
+		printf("sv2_max_source_channels = %d\n", ckpool.sv2_max_source_channels);
+		printf("sv2_max_client_channels = %d\n", ckpool.sv2_max_client_channels);
 	}
 #endif
 	printf("upstream = %s\n", ckpool.upstream ? ckpool.upstream : "(none)");
@@ -2354,12 +2433,15 @@ int main(int argc, char **argv)
 	/* Ignore sigpipe */
 	signal(SIGPIPE, SIG_IGN);
 
-	/* A config test must not leave anything behind on the filesystem. */
+	/* A config test must not leave anything behind on the filesystem, but
+	 * still refuses an existing socket directory a real start would. */
 	if (!ckpool.testconfig) {
 		ret = mkdir(ckpool.socket_dir, 0750);
 		if (ret && errno != EEXIST)
 			quit(1, "Failed to make directory %s", ckpool.socket_dir);
-	}
+		check_socket_dir(true);
+	} else
+		check_socket_dir(false);
 
 	parse_config();
 	/* Set defaults if not found in config file */
@@ -2429,21 +2511,21 @@ int main(int argc, char **argv)
 	 * SV2-only configs need no serverurl (SV1) entries. */
 	append_sv2_serverurls(ckpool.sv2url, ckpool.sv2urls, false, 3336);
 	append_sv2_serverurls(ckpool.sv2jdurl, ckpool.sv2jdurls, true, 3337);
+	if (ckpool.sv2urls)
+		sv2_strat_check_limits();
 	/*
-	 * SV2 has no version-mask advertisement: NewExtendedMiningJob's
-	 * version_rolling_allowed grants every BIP320 general-purpose bit
-	 * (0x1fffe000), and clients cannot be told about a narrower policy the
-	 * way SV1 mining.configure does. Shares rolling bits outside the mask
-	 * are rejected invalid-share, so a narrowed mask silently costs SV2
-	 * miners work. Warn loudly; version_mask == 0 refuses
-	 * REQUIRES_VERSION_ROLLING clients outright at SetupConnection instead.
+	 * SV2 has no version-mask advertisement: clients may roll every BIP323
+	 * general purpose bit (0x1fffffe0) and cannot be told about a narrower
+	 * policy the way SV1 mining.configure does. version_mask therefore only
+	 * switches SV2 rolling on or off; 0 refuses REQUIRES_VERSION_ROLLING
+	 * clients at SetupConnection and fixes the version for everyone else.
+	 * The default version_mask 0x1fffe000 is not worth a notice.
 	 */
 	if ((ckpool.sv2urls || ckpool.sv2jdurls) && ckpool.version_mask &&
-	    ckpool.version_mask != 0x1fffe000) {
-		LOGWARNING("version_mask 0x%08x is narrower than BIP320 0x1fffe000: "
-			   "SV2 clients are granted all BIP320 bits by version_rolling_allowed "
-			   "and cannot learn the narrower mask — shares rolling excluded bits "
-			   "will be rejected", ckpool.version_mask);
+	    ckpool.version_mask != 0x1fffffe0 && ckpool.version_mask != 0x1fffe000) {
+		LOGNOTICE("version_mask 0x%08x applies to SV1 only: SV2 clients may roll "
+			  "all BIP323 bits 0x1fffffe0 (set 0 to disable SV2 version rolling)",
+			  ckpool.version_mask);
 	}
 	/*
 	 * Default Noise key paths when not set in the conf file.

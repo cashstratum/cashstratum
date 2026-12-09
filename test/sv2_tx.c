@@ -112,6 +112,12 @@ static void test_compact_size(void)
 		expect(q == p, "compact size consumes exactly what it wrote");
 	}
 
+	/* Little endian whatever the host */
+	p = buf;
+	sv2_write_compact_size(&p, 0x0102030405060708ull);
+	expect(p - buf == 9 && buf[0] == 0xff && buf[1] == 0x08 && buf[8] == 0x01,
+	       "64 bit compact size is little endian");
+
 	/* Truncation must fail rather than read past the end. */
 	p = buf;
 	sv2_write_compact_size(&p, 0xffff);
@@ -205,6 +211,54 @@ static void test_witness_tx(void)
 		}
 		expect(!bad, "every truncation of a witness tx is rejected");
 	}
+}
+
+/* What Bitcoin refuses to deserialise is refused here too */
+static void test_consensus_rules(void)
+{
+	const uint8_t noncanon2[] = {0xfd, 0x05, 0x00}, noncanon4[] = {0xfe, 0xff, 0xff, 0x00, 0x00};
+	const uint8_t canon[] = {0xfd, 0xfd, 0x00}, *q;
+	uint8_t tx[512], wit[512], stripped[256];
+	size_t len, slen, wlen, nin, i;
+	uint8_t txid[32];
+	uint64_t n;
+
+	q = noncanon2;
+	expect(!sv2_read_compact_size(&q, noncanon2 + 3, &n), "non canonical 2 byte size rejected");
+	q = noncanon4;
+	expect(!sv2_read_compact_size(&q, noncanon4 + 5, &n), "non canonical 4 byte size rejected");
+	q = canon;
+	expect(sv2_read_compact_size(&q, canon + 3, &n) && n == 253, "canonical 2 byte size read");
+
+	len = unhex(tx, genesis_cb);
+	memset(tx + len, 0xab, 16);
+	expect(!sv2_bitcoin_txid(tx, len + 16, txid), "txid refuses trailing bytes");
+	/* No outputs: version, input, then a zero output count and locktime */
+	{
+		size_t nout_ofs = 4 + 1 + 36 + 1 + tx[4 + 1 + 36] + 4;
+
+		tx[nout_ofs] = 0;
+		memset(tx + nout_ofs + 1, 0, 4);
+		expect(!sv2_bitcoin_tx_parse(tx, nout_ofs + 5, NULL, NULL, NULL),
+		       "no outputs rejected");
+	}
+
+	len = unhex(wit, segwit_full);
+	wit[5] = 0x02;
+	expect(!sv2_bitcoin_tx_parse(wit, len, NULL, NULL, NULL), "witness flag 2 rejected");
+	/* The flag with only empty witnesses */
+	slen = unhex(stripped, segwit_stripped);
+	nin = stripped[4];
+	memcpy(wit, stripped, 4);
+	wit[4] = 0x00;
+	wit[5] = 0x01;
+	memcpy(wit + 6, stripped + 4, slen - 8);
+	wlen = 6 + slen - 8;
+	for (i = 0; i < nin; i++)
+		wit[wlen++] = 0;
+	memcpy(wit + wlen, stripped + slen - 4, 4);
+	wlen += 4;
+	expect(!sv2_bitcoin_tx_parse(wit, wlen, NULL, NULL, NULL), "empty witnesses rejected");
 }
 
 /* Walk two transactions laid end to end, as template_split_block() does. */
@@ -315,6 +369,7 @@ int main(void)
 	test_have_bytes();
 	test_legacy_tx();
 	test_witness_tx();
+	test_consensus_rules();
 	test_walk_sequence();
 	test_merkle();
 	test_nbits_diff();

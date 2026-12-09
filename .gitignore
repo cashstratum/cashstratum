@@ -76,6 +76,7 @@ test/addrclassify
 test/cbfinal
 test/merklebranch
 test/nodecompat
+test/version_mask
 *.a
 testing/sv2-interop/target/
 sv2-interop-target/

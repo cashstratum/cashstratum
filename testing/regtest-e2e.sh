@@ -92,6 +92,10 @@ POOLFEE_PCT=2
 # with sharelogs beside the baseline daemon. Kept <= 4000 like the diff pool.
 PROP_STRATUM_PORT=3337
 PROP_FEE_PCT=50
+# Scenario 23: a pool whose bchaddress and pooladdress are both P2SH32, run
+# once in solo mode (-B) and once in pool mode. <= 4000 like the others.
+P2SH32_SOLO_PORT=3339
+P2SH32_POOLMODE_PORT=3340
 WALLET_NAME="e2e"
 RPC_USER="e2euser"
 RPC_PASS="e2epass"
@@ -101,6 +105,7 @@ BITCOIND_PID=""
 DAEMON_PID=""
 DIFFPOOL_PID=""
 PROP_PID=""
+P2SH32_PID=""
 MINERD_PIDS=()
 SCENARIO8_ADDR_A=""
 
@@ -160,6 +165,10 @@ cleanup() {
 	if [[ -n "$PROP_PID" ]] && kill -0 "$PROP_PID" >/dev/null 2>&1; then
 		kill "$PROP_PID" >/dev/null 2>&1 || true
 		wait "$PROP_PID" 2>/dev/null || true
+	fi
+	if [[ -n "$P2SH32_PID" ]] && kill -0 "$P2SH32_PID" >/dev/null 2>&1; then
+		kill "$P2SH32_PID" >/dev/null 2>&1 || true
+		wait "$P2SH32_PID" 2>/dev/null || true
 	fi
 	if [[ -n "$BITCOIND_PID" ]] && kill -0 "$BITCOIND_PID" >/dev/null 2>&1; then
 		bch_cli stop >/dev/null 2>&1 || kill "$BITCOIND_PID" >/dev/null 2>&1 || true
@@ -776,7 +785,7 @@ scenario_3_legacy() {
 scenario_4_fallback() {
 	log "=== Scenario 4: non-address username (rig01), pool fallback ==="
 	local hash; hash=$(mine_block_as "rig01")
-	# Fallback users mine to the pool's own bchaddress (README.md D2 /
+	# Fallback users mine to the pool's own bchaddress (the
 	# stratifier.c pool_fallback path) -- fee split still applies.
 	assert_split "scenario4 (rig01 fallback)" "$hash" "$POOL_ADDR"
 }
@@ -1209,6 +1218,230 @@ scenario_9_prefixed_and_bare_same_user() {
 	log "scenario9: user rows for this address: ${user_list:-<none>}"
 	check "scenario9: prefixed and bare spellings resolve to exactly ONE user (observed $rows: ${user_list:-<none>})" \
 		"$([[ "$rows" == "1" ]] && echo true || echo false)"
+}
+
+# ---------------------------------------------------------------------------
+# Scenario 22 -- a P2SH32 payout address
+#
+# A P2SH32 CashAddr carries a 32-byte script hash and pays the 35-byte
+# script OP_HASH256 <32> OP_EQUAL (aa 20 <hash> 87). Bare, it is 61
+# characters rather than the 42 of every 20-byte address, so a shape check
+# that only knows 42 does not see an address at all and mines the user to the
+# POOL's own bchaddress instead. The node wallet never hands one out, so
+# testing/p2sh32_addr.py encodes one, from HASH256 of a one-byte redeem
+# script, and the node's own validateaddress cross-checks it before use.
+# ---------------------------------------------------------------------------
+
+scenario_22_p2sh32_payout() {
+	local hash32 addr bare want_script valid node_script
+	read -r hash32 addr < <(python3 -I "$SCRIPT_DIR/p2sh32_addr.py" bchreg)
+	bare="${addr#*:}"
+	want_script="aa20${hash32}87"
+	log "=== Scenario 22: bare P2SH32 username (${bare}.w1) is paid its own 35-byte script ==="
+
+	check "scenario22: encoded P2SH32 address is 61 characters bare (observed ${#bare})" \
+		"$([[ ${#bare} -eq 61 ]] && echo true || echo false)"
+	valid=$(bch_cli validateaddress "$addr" | jq -r '.isvalid')
+	node_script=$(bch_cli validateaddress "$addr" | jq -r '.scriptPubKey // empty')
+	check "scenario22: the node accepts the encoded P2SH32 address (isvalid=$valid)" \
+		"$([[ "$valid" == "true" ]] && echo true || echo false)"
+	check "scenario22: the node's scriptPubKey for it is aa20<hash>87 (observed $node_script)" \
+		"$([[ "$node_script" == "$want_script" ]] && echo true || echo false)"
+
+	local hash block vout_count spk0 spk1 rawcb pool_script fee_script v0 v1 sats0 sats1 total fee_expected
+	hash=$(mine_block_as "${bare}.w1")
+	if [[ -z "$hash" ]]; then
+		check "scenario22: block was found within timeout" "false"
+		return
+	fi
+	block=$(bch_cli getblock "$hash" 2)
+	vout_count=$(printf '%s' "$block" | jq '.tx[0].vout | length')
+	spk0=$(printf '%s' "$block" | jq -r '.tx[0].vout[0].scriptPubKey.hex')
+	spk1=$(printf '%s' "$block" | jq -r '.tx[0].vout[1].scriptPubKey.hex')
+	rawcb=$(printf '%s' "$block" | jq -r '.tx[0].hex')
+	pool_script=$(bch_cli validateaddress "$POOL_ADDR" | jq -r '.scriptPubKey')
+	fee_script=$(bch_cli validateaddress "$FEE_ADDR" | jq -r '.scriptPubKey')
+	log "scenario22: block $hash coinbase vout[0] script $spk0"
+
+	check "scenario22: coinbase has exactly 2 outputs (observed: $vout_count)" \
+		"$([[ "$vout_count" == "2" ]] && echo true || echo false)"
+	check "scenario22: vout[0] pays exactly the P2SH32 script $want_script (observed $spk0)" \
+		"$([[ "$spk0" == "$want_script" ]] && echo true || echo false)"
+	check "scenario22: the raw coinbase carries the 35-byte script with its length byte (23${want_script})" \
+		"$([[ "$rawcb" == *"23${want_script}"* ]] && echo true || echo false)"
+	check "scenario22: vout[1] pays the fee address (observed $spk1, expected $fee_script)" \
+		"$([[ "$spk1" == "$fee_script" ]] && echo true || echo false)"
+	check "scenario22: no output pays the pool's own bchaddress ($pool_script)" \
+		"$(printf '%s' "$block" | jq -e --arg s "$pool_script" '[.tx[0].vout[].scriptPubKey.hex] | index($s) == null' >/dev/null && echo true || echo false)"
+
+	v0=$(printf '%s' "$block" | jq -r '.tx[0].vout[0].value')
+	v1=$(printf '%s' "$block" | jq -r '.tx[0].vout[1].value')
+	sats0=$(jq -n --arg v "$v0" '($v|tonumber) * 100000000 | round')
+	sats1=$(jq -n --arg v "$v1" '($v|tonumber) * 100000000 | round')
+	total=$((sats0 + sats1))
+	fee_expected=$((total * POOLFEE_PCT / 100))
+	check "scenario22: vout[1] is exactly the ${POOLFEE_PCT}% fee (observed $sats1, expected $fee_expected)" \
+		"$([[ "$sats1" -eq "$fee_expected" ]] && echo true || echo false)"
+
+	local logtext="" users_json rows
+	[[ -f "$LOGDIR/e2e.log" ]] && logtext=$(cat "$LOGDIR/e2e.log")
+	check "scenario22: the P2SH32 user was not sent to the pool fallback" \
+		"$(printf '%s' "$logtext" | grep -F "$bare" | grep -q "mining to pool address" && echo false || echo true)"
+
+	# The prefixed, uppercased spelling is the same user under its canonical
+	# bchreg:<lowercase> key, exactly like a 20-byte address (scenario 9).
+	local pid upper
+	upper=$(printf '%s' "$addr" | tr '[:lower:]' '[:upper:]')
+	pid=$(run_miner "${upper}.w2")
+	sleep 5
+	users_json=$(ckpmsg_json users)
+	stop_miner "$pid"
+	rows=$(printf '%s' "$users_json" \
+		| jq -r --arg p "$bare" '[.users[]? | select((.user | sub("^[^:]*:";"")) == $p)] | length' 2>/dev/null) || rows="jq-error"
+	check "scenario22: bare and prefixed uppercase spellings are ONE user (observed $rows)" \
+		"$([[ "$rows" == "1" ]] && echo true || echo false)"
+	check "scenario22: that user is keyed by the canonical $addr" \
+		"$(printf '%s' "$users_json" | jq -e --arg u "$addr" '[.users[]?.user] | index($u) != null' >/dev/null && echo true || echo false)"
+
+	# The same 32-byte hash as a P2PKH (version 0x03) has a valid checksum but
+	# no script anyone can spend. Bare, it is still 61 characters, so it must
+	# be refused as a bad address -- never authorised onto the pool fallback.
+	local p2pkh32 response
+	read -r _ p2pkh32 < <(python3 -I "$SCRIPT_DIR/p2sh32_addr.py" bchreg 51 03)
+	response=$(stratum_probe "${p2pkh32#*:}.w1" "x")
+	check "scenario22: a bare 32-byte P2PKH gets the explicit invalid-address error" \
+		"$(printf '%s' "$response" | grep -qi "Invalid BCH address" && echo true || echo false)"
+	check "scenario22: no mining.notify (work) was served to the 32-byte P2PKH" \
+		"$(printf '%s' "$response" | grep -q '"method"[[:space:]]*:[[:space:]]*"mining.notify"' && echo false || echo true)"
+}
+
+# ---------------------------------------------------------------------------
+# Scenario 23 -- P2SH32 bchaddress and pooladdress
+#
+# The pool's own two addresses can be P2SH32 too. bchaddress receives the
+# reward of a non-address username in solo mode (the pool fallback) and of
+# every share in pool mode; pooladdress receives the operator fee in both. So
+# one coinbase carries two 35-byte scripts, back to back: the reward output's
+# script, the fee output's 8-byte value, then the fee output's script. Two
+# different hashes keep the outputs apart. Each mode runs its own daemon on its
+# own port beside the baseline one, sharing the regtest node.
+# ---------------------------------------------------------------------------
+
+# p2sh32_pool_leg TAG PORT DAEMON_FLAG POOL_ADDR POOL_SCRIPT FEE_ADDR FEE_SCRIPT
+# DAEMON_FLAG is "-B" for solo mode, "-" for pool mode.
+p2sh32_pool_leg() {
+	local tag="$1" port="$2" flag="$3" pool_addr="$4" pool_script="$5" fee_addr="$6" fee_script="$7"
+	local conf="$WORKDIR/ckpool-p2sh32-$tag.conf" sockdir="$WORKDIR/sock-p2sh32-$tag/"
+	local logdir="$WORKDIR/logs-p2sh32-$tag" name="e2e-p2sh32-$tag" label="scenario23 ($tag mode)"
+	local -a flags=()
+	[[ "$flag" != "-" ]] && flags=("$flag")
+	mkdir -p "$sockdir"
+
+	jq -n \
+		--arg url "127.0.0.1:$RPC_PORT" \
+		--arg auth "$RPC_USER" \
+		--arg pass "$RPC_PASS" \
+		--arg bchaddress "$pool_addr" \
+		--arg pooladdress "$fee_addr" \
+		--arg serverurl "127.0.0.1:$port" \
+		--arg logdir "$logdir" \
+		--argjson poolfee "$POOLFEE_PCT" \
+		'{
+			btcd: [ { url: $url, auth: $auth, pass: $pass, notify: true } ],
+			bchaddress: $bchaddress,
+			pooladdress: $pooladdress,
+			poolfee: $poolfee,
+			btcsig: "/regtest-e2e-p2sh32/",
+			blockpoll: 100,
+			donation: 0,
+			nonce1length: 4,
+			nonce2length: 8,
+			update_interval: 30,
+			serverurl: [ $serverurl ],
+			mindiff: 1,
+			startdiff: 1,
+			maxdiff: 0,
+			logdir: $logdir
+		}' >"$conf"
+
+	log "starting CashStratum ${flags[*]:-(pool mode)} with P2SH32 bchaddress and pooladdress on port $port ..."
+	"$CKPOOL_BIN" "${flags[@]}" -c "$conf" -s "$sockdir" -n "$name" -l 7 -L \
+		>"$WORKDIR/$name.stdout.log" 2>&1 &
+	P2SH32_PID=$!
+	# A daemon that refuses either address exits at startup. That is a failed
+	# assertion here, not a missing prerequisite.
+	if ! wait_for_tcp 127.0.0.1 "$port" 60; then
+		check "$label: daemon starts with a P2SH32 bchaddress and pooladdress (see $WORKDIR/$name.stdout.log)" "false"
+		kill "$P2SH32_PID" >/dev/null 2>&1 || true
+		wait "$P2SH32_PID" 2>/dev/null || true
+		P2SH32_PID=""
+		return
+	fi
+	check "$label: daemon starts with a P2SH32 bchaddress and pooladdress" "true"
+
+	local hash block vout_count spk0 spk1 rawcb v0 v1 sats0 sats1 total fee_expected
+	hash=$(MINER_PORT="$port" mine_block_as "rig23${tag}")
+	check "$label: the log names the P2SH32 fee address" \
+		"$(cat "$logdir/$name.log" "$WORKDIR/$name.stdout.log" 2>/dev/null | grep -qF "percent pool operator fee to $fee_addr" && echo true || echo false)"
+	if [[ "$flag" == "-B" ]]; then
+		check "$label: rig23${tag} was sent to the pool fallback" \
+			"$(grep -qF "User rig23${tag} is not a BCH address, mining to pool address" "$logdir/$name.log" 2>/dev/null && echo true || echo false)"
+	fi
+	kill "$P2SH32_PID" >/dev/null 2>&1 || true
+	wait "$P2SH32_PID" 2>/dev/null || true
+	P2SH32_PID=""
+	if [[ -z "$hash" ]]; then
+		check "$label: block was found within timeout" "false"
+		return
+	fi
+
+	block=$(bch_cli getblock "$hash" 2)
+	vout_count=$(printf '%s' "$block" | jq '.tx[0].vout | length')
+	spk0=$(printf '%s' "$block" | jq -r '.tx[0].vout[0].scriptPubKey.hex')
+	spk1=$(printf '%s' "$block" | jq -r '.tx[0].vout[1].scriptPubKey.hex')
+	rawcb=$(printf '%s' "$block" | jq -r '.tx[0].hex')
+	log "$label: block $hash vout[0] script $spk0, vout[1] script $spk1"
+
+	check "$label: coinbase has exactly 2 outputs (observed: $vout_count)" \
+		"$([[ "$vout_count" == "2" ]] && echo true || echo false)"
+	check "$label: vout[0] pays exactly the bchaddress script $pool_script (observed $spk0)" \
+		"$([[ "$spk0" == "$pool_script" ]] && echo true || echo false)"
+	check "$label: vout[1] pays exactly the pooladdress script $fee_script (observed $spk1)" \
+		"$([[ "$spk1" == "$fee_script" ]] && echo true || echo false)"
+	# Length byte 0x23, the reward script, the fee output's 8-byte value, then
+	# length byte 0x23 and the fee script.
+	check "$label: the raw coinbase carries both 35-byte scripts with their length bytes, in order" \
+		"$([[ "$rawcb" =~ 23${pool_script}[0-9a-f]{16}23${fee_script} ]] && echo true || echo false)"
+
+	v0=$(printf '%s' "$block" | jq -r '.tx[0].vout[0].value')
+	v1=$(printf '%s' "$block" | jq -r '.tx[0].vout[1].value')
+	sats0=$(jq -n --arg v "$v0" '($v|tonumber) * 100000000 | round')
+	sats1=$(jq -n --arg v "$v1" '($v|tonumber) * 100000000 | round')
+	total=$((sats0 + sats1))
+	fee_expected=$((total * POOLFEE_PCT / 100))
+	check "$label: vout[1] is exactly the ${POOLFEE_PCT}% fee (observed $sats1, expected $fee_expected)" \
+		"$([[ "$sats1" -eq "$fee_expected" ]] && echo true || echo false)"
+	check "$label: vout[0] is the rest of coinbasevalue (observed $sats0, expected $((total - fee_expected)))" \
+		"$([[ "$sats0" -eq $((total - fee_expected)) ]] && echo true || echo false)"
+}
+
+scenario_23_p2sh32_pool_and_fee() {
+	local pool_hash pool_addr fee_hash fee_addr pool_script fee_script
+	read -r pool_hash pool_addr < <(python3 -I "$SCRIPT_DIR/p2sh32_addr.py" bchreg 53)
+	read -r fee_hash fee_addr < <(python3 -I "$SCRIPT_DIR/p2sh32_addr.py" bchreg 54)
+	pool_script="aa20${pool_hash}87"
+	fee_script="aa20${fee_hash}87"
+	log "=== Scenario 23: P2SH32 bchaddress ($pool_addr) and pooladdress ($fee_addr) ==="
+
+	check "scenario23: the node's scriptPubKey for the P2SH32 bchaddress is $pool_script" \
+		"$([[ "$(bch_cli validateaddress "$pool_addr" | jq -r '.scriptPubKey // empty')" == "$pool_script" ]] && echo true || echo false)"
+	check "scenario23: the node's scriptPubKey for the P2SH32 pooladdress is $fee_script" \
+		"$([[ "$(bch_cli validateaddress "$fee_addr" | jq -r '.scriptPubKey // empty')" == "$fee_script" ]] && echo true || echo false)"
+
+	# Solo mode: rig23solo is not an address, so it mines to bchaddress.
+	p2sh32_pool_leg solo "$P2SH32_SOLO_PORT" -B "$pool_addr" "$pool_script" "$fee_addr" "$fee_script"
+	# Pool mode: every share mines to bchaddress.
+	p2sh32_pool_leg pool "$P2SH32_POOLMODE_PORT" - "$pool_addr" "$pool_script" "$fee_addr" "$fee_script"
 }
 
 # ---------------------------------------------------------------------------
@@ -1956,9 +2189,11 @@ main() {
 	scenario_8_per_user_round_independence
 	scenario_9_prefixed_and_bare_same_user
 	scenario_10_coinbase_scriptsig
+	scenario_22_p2sh32_payout
 
 	scenario_20_prop_fifty_percent_split
 	scenario_21_poolfee_fail_closed
+	scenario_23_p2sh32_pool_and_fee
 
 	write_diffpolicy_conf
 	start_diffpolicy_pool

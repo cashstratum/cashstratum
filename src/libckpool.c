@@ -877,9 +877,10 @@ void _close_unix_socket(int *sockd, const char *server_path)
 	_Close(sockd);
 }
 
+/* Open a unix socket at server_path only its owner can use, which it can
+ * then give its group as it needs. */
 int _open_unix_server(const char *server_path, const char *file, const char *func, const int line)
 {
-	mode_t mode = S_IRWXU | S_IRWXG; // Owner+Group RWX
 	struct sockaddr_un serveraddr;
 	int sockd = -1, len, ret;
 	struct stat buf;
@@ -895,7 +896,7 @@ int _open_unix_server(const char *server_path, const char *file, const char *fun
 		goto out;
 	}
 
-	if (!stat(server_path, &buf)) {
+	if (!lstat(server_path, &buf)) {
 		if ((buf.st_mode & S_IFMT) == S_IFSOCK) {
 			ret = unlink(server_path);
 			if (ret) {
@@ -919,6 +920,15 @@ int _open_unix_server(const char *server_path, const char *file, const char *fun
 	serveraddr.sun_family = AF_UNIX;
 	strcpy(serveraddr.sun_path, server_path);
 
+	/* Linux creates it with the socket's own mode, less the umask, so no
+	 * one else ever has access, not even between bind and chmod. The
+	 * umask itself is the whole process's, so is left alone. */
+	if (unlikely(fchmod(sockd, S_IRWXU))) {
+		LOGERR("Failed to set socket mode in open_unix_server");
+		close(sockd);
+		sockd = -1;
+		goto out;
+	}
 	ret = bind(sockd, (struct sockaddr *)&serveraddr, sizeof(serveraddr));
 	if (unlikely(ret < 0)) {
 		LOGERR("Failed to bind to socket in open_unix_server");
@@ -927,9 +937,13 @@ int _open_unix_server(const char *server_path, const char *file, const char *fun
 		goto out;
 	}
 
-	ret = chmod(server_path, mode);
-	if (unlikely(ret < 0))
-		LOGERR("Failed to set mode in open_unix_server - continuing");
+	ret = chmod(server_path, S_IRWXU);
+	if (unlikely(ret < 0)) {
+		LOGERR("Failed to set mode in open_unix_server");
+		close_unix_socket(sockd, server_path);
+		sockd = -1;
+		goto out;
+	}
 
 	ret = listen(sockd, SOMAXCONN);
 	if (unlikely(ret < 0)) {
@@ -1018,6 +1032,35 @@ int wait_read_select(int sockd, float timeout)
 	return ret;
 }
 
+/* Read exactly len bytes, giving up after timeout seconds in all, however
+ * slowly they trickle in. Returns len, or -1 on failure or timeout. */
+int read_length_timeout(int sockd, void *buf, int len, int timeout)
+{
+	ts_t start, now;
+	int ret, ofs = 0;
+
+	if (unlikely(len < 1 || sockd < 0))
+		return -1;
+	/* Not the wall clock, which can be stepped */
+	clock_gettime(CLOCK_MONOTONIC, &start);
+	while (ofs < len) {
+		double left;
+
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		left = timeout - ((double)(now.tv_sec - start.tv_sec) +
+				  (now.tv_nsec - start.tv_nsec) / 1e9);
+		if (left <= 0 || wait_read_select(sockd, left) < 1)
+			return -1;
+		ret = recv(sockd, buf + ofs, len - ofs, MSG_DONTWAIT);
+		if (ret == 0 || (ret < 0 && errno != EAGAIN && errno != EWOULDBLOCK &&
+				 errno != EINTR))
+			return -1;
+		if (ret > 0)
+			ofs += ret;
+	}
+	return len;
+}
+
 int read_length(int sockd, void *buf, int len)
 {
 	int ret, ofs = 0;
@@ -1038,6 +1081,16 @@ int read_length(int sockd, void *buf, int len)
 	return ofs;
 }
 
+/* Each part of a message has to arrive within its timeout, however slowly it
+ * trickles in, or one peer could hold up the thread reading it for good. No
+ * timeout waits as long as it takes. */
+static int read_unix_length(int sockd, void *buf, int len, int timeout)
+{
+	if (timeout > 0)
+		return read_length_timeout(sockd, buf, len, timeout);
+	return read_length(sockd, buf, len);
+}
+
 /* Use a standard message across the unix sockets:
  * 4 byte length of message as little endian encoded uint32_t followed by the
  * string. Return NULL in case of failure. */
@@ -1047,14 +1100,8 @@ char *_recv_unix_msg(int sockd, int timeout1, int timeout2, const char *file, co
 	uint32_t msglen;
 	int ret, ern;
 
-	ret = wait_read_select(sockd, timeout1);
-	if (unlikely(ret < 1)) {
-		ern = errno;
-		LOGERR("Select1 failed in recv_unix_msg (%d)", ern);
-		goto out;
-	}
 	/* Get message length */
-	ret = read_length(sockd, &msglen, 4);
+	ret = read_unix_length(sockd, &msglen, 4, timeout1);
 	if (unlikely(ret < 4)) {
 		ern = errno;
 		LOGERR("Failed to read 4 byte length in recv_unix_msg (%d?)", ern);
@@ -1070,24 +1117,11 @@ char *_recv_unix_msg(int sockd, int timeout1, int timeout2, const char *file, co
 		LOGWARNING("Invalid message length %u sent to recv_unix_msg", msglen);
 		goto out;
 	}
-	ret = wait_read_select(sockd, timeout2);
-	if (unlikely(ret < 1)) {
-		ern = errno;
-		LOGERR("Select2 failed in recv_unix_msg (%d)", ern);
-		goto out;
-	}
-	/* Bound the body read. It is a blocking MSG_WAITALL loop issued from
-	 * the single threaded accept loops, so a peer that sends a length then
-	 * stalls would otherwise freeze all pool IPC indefinitely. */
-	{
-		struct timeval tv;
-
-		tv.tv_sec = timeout2 > 0 ? timeout2 : 60;
-		tv.tv_usec = 0;
-		setsockopt(sockd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-	}
+	/* Bound the body read too, as it is issued from the single threaded
+	 * accept loops, so a peer that sends a length then stalls would
+	 * otherwise freeze all pool IPC indefinitely. */
 	buf = ckzalloc(msglen + 1);
-	ret = read_length(sockd, buf, msglen);
+	ret = read_unix_length(sockd, buf, msglen, timeout2 > 0 ? timeout2 : 60);
 	if (unlikely(ret < 0 || (uint32_t)ret < msglen)) {
 		ern = errno;
 		LOGERR("Failed to read %u bytes in recv_unix_msg (%d?)", msglen, ern);
@@ -1164,6 +1198,13 @@ bool _send_unix_msg(int sockd, const char *buf, int timeout, const char *file, c
 		goto out;
 	}
 	msglen = htole32(len);
+	/* A peer that doesn't read would otherwise hold up this thread for
+	 * good once its socket buffer is full */
+	if (timeout > 0) {
+		struct timeval tv = { timeout, 0 };
+
+		setsockopt(sockd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+	}
 	ret = wait_write_select(sockd, timeout);
 	if (unlikely(ret < 1)) {
 		ern = errno;
@@ -1556,6 +1597,35 @@ const int hex2bin_tbl[256] = {
 	-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
 };
 
+const char *workername_error(const char *workername)
+{
+	const unsigned char *p;
+
+	if (!workername)
+		return "Invalid workername parameter";
+	if (!workername[0])
+		return "Empty workername parameter";
+	if (workername[0] == '.' || workername[0] == '_')
+		return "Empty username parameter";
+	if (strchr(workername, '/'))
+		return "Invalid character in username";
+	/* Reject control characters outright. The workername is stored, is
+	 * echoed into the sharelog record, and reaches half a dozen log
+	 * format strings; a newline in it lets an unauthenticated client
+	 * forge whole log lines, up to and including a fake block-solve
+	 * record. No legitimate miner sends one: a stratum username is a
+	 * JSON string, so a real control character has to be deliberately
+	 * escaped to get there, and an SV2 user identity is printable text.
+	 * DEL (0x7f) is included; bytes >= 0x80 are not, as they cannot
+	 * terminate or start a log line and rejecting them would break
+	 * non-ASCII worker names that work today. */
+	for (p = (const unsigned char *)workername; *p; p++) {
+		if (unlikely(*p < 0x20 || *p == 0x7f))
+			return "Control character in username";
+	}
+	return NULL;
+}
+
 bool _validhex(const char *buf, const char *file, const char *func, const int line)
 {
 	unsigned int i, slen;
@@ -1578,6 +1648,27 @@ bool _validhex(const char *buf, const char *file, const char *func, const int li
 	ret = true;
 out:
 	return ret;
+}
+
+bool parse_version_mask(const char *str, uint32_t *out)
+{
+	uint32_t val = 0;
+	size_t i, len;
+
+	if (!str)
+		return false;
+	len = strlen(str);
+	if (!len || len > 8)
+		return false;
+	for (i = 0; i < len; i++) {
+		int nibble = hex2bin_tbl[(uchar)str[i]];
+
+		if (nibble < 0)
+			return false;
+		val = (val << 4) | (uint32_t)nibble;
+	}
+	*out = val;
+	return true;
 }
 
 /* Does the reverse of bin2hex but does not allocate any ram */
@@ -1698,6 +1789,15 @@ bool cmdmatch(const char *buf, const char *cmd)
 	return !strncasecmp(buf, cmd, cmdlen);
 }
 
+/* What follows a command and its separator, len bytes in all, or an empty
+ * string if the message is no longer than that */
+char *cmd_arg(char *buf, const size_t len)
+{
+	size_t buflen = strlen(buf);
+
+	return buflen > len ? buf + len : buf + buflen;
+}
+
 
 static const char base64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -1747,6 +1847,116 @@ char *http_base64(const char *src)
 	}
 	*dst = 0;
 	return (str);
+}
+
+/* What per source limits should treat address as: an IPv4 address itself, or
+ * the /64 of an IPv6 address since a single host is commonly given all of one.
+ * An IPv4 mapped address is the IPv4 address it carries, as they all share one
+ * /64. Anything that isn't an address is used as is. */
+void address_source(char source[INET6_ADDRSTRLEN], const char *address)
+{
+	struct in6_addr in6;
+
+	if (inet_pton(AF_INET6, address, &in6) == 1) {
+		if (IN6_IS_ADDR_V4MAPPED(&in6)) {
+			inet_ntop(AF_INET, &in6.s6_addr[12], source, INET6_ADDRSTRLEN);
+			return;
+		}
+		memset(&in6.s6_addr[8], 0, 8);
+		inet_ntop(AF_INET6, &in6, source, INET6_ADDRSTRLEN);
+		return;
+	}
+	snprintf(source, INET6_ADDRSTRLEN, "%s", address);
+}
+
+/* Binary safe base64 encoding of len bytes of src into a newly allocated
+ * NUL terminated string. */
+char *bin2base64(const uchar *src, const size_t len)
+{
+	size_t l = len;
+	char *str, *dst;
+	uint32_t t;
+
+	str = ckalloc(((len + 2) / 3) * 4 + 1);
+	dst = str;
+	while (l >= 3) {
+		t = ((uint32_t)src[0] << 16) | ((uint32_t)src[1] << 8) | src[2];
+		*dst++ = base64[(t >> 18) & 0x3f];
+		*dst++ = base64[(t >> 12) & 0x3f];
+		*dst++ = base64[(t >> 6) & 0x3f];
+		*dst++ = base64[t & 0x3f];
+		src += 3;
+		l -= 3;
+	}
+	if (l) {
+		t = (uint32_t)src[0] << 16;
+		if (l == 2)
+			t |= (uint32_t)src[1] << 8;
+		*dst++ = base64[(t >> 18) & 0x3f];
+		*dst++ = base64[(t >> 12) & 0x3f];
+		*dst++ = l == 2 ? base64[(t >> 6) & 0x3f] : '=';
+		*dst++ = '=';
+	}
+	*dst = '\0';
+	return str;
+}
+
+static int base64_val(const char c)
+{
+	if (c >= 'A' && c <= 'Z')
+		return c - 'A';
+	if (c >= 'a' && c <= 'z')
+		return c - 'a' + 26;
+	if (c >= '0' && c <= '9')
+		return c - '0' + 52;
+	if (c == '+')
+		return 62;
+	if (c == '/')
+		return 63;
+	return -1;
+}
+
+/* Decode padded base64 src into a newly allocated buffer, storing its length
+ * in outlen. Returns NULL on any malformed input. */
+uchar *base642bin(const char *src, size_t *outlen)
+{
+	size_t slen, i, pad = 0, o = 0;
+	uchar *out;
+
+	*outlen = 0;
+	if (unlikely(!src))
+		return NULL;
+	slen = strlen(src);
+	if (unlikely(!slen || slen % 4))
+		return NULL;
+	if (src[slen - 1] == '=')
+		pad++;
+	if (src[slen - 2] == '=')
+		pad++;
+	out = ckalloc(slen / 4 * 3);
+	for (i = 0; i < slen; i += 4) {
+		int v[4], j;
+		uint32_t t;
+
+		for (j = 0; j < 4; j++) {
+			/* Padding is only valid in the final quantum */
+			if (src[i + j] == '=' && i + 4 == slen && j >= 4 - (int)pad)
+				v[j] = 0;
+			else if (unlikely((v[j] = base64_val(src[i + j])) < 0)) {
+				dealloc(out);
+				return NULL;
+			}
+		}
+		t = ((uint32_t)v[0] << 18) | ((uint32_t)v[1] << 12) |
+		    ((uint32_t)v[2] << 6) | (uint32_t)v[3];
+		out[o++] = (t >> 16) & 0xff;
+		if (i + 4 < slen || pad < 2)
+			out[o++] = (t >> 8) & 0xff;
+		if (i + 4 < slen || pad < 1)
+			out[o++] = t & 0xff;
+	}
+	*outlen = o;
+	return out;
 }
 
 static const int8_t charset_rev[128] = {
@@ -1848,20 +2058,35 @@ static int __maybe_unused address_to_scripttxn(char *psh, const char *addr)
 
 static int __maybe_unused segaddress_to_txn(char *p2h, const char *addr)
 {
-	int data_len, witdata_len = 0;
-	char *witdata = &p2h[2];
+	int data_len, witdata_len = 0, padbits;
+	char witdata[64];
 	uint8_t data[84];
 
 	if (unlikely(!bech32_decode(data, sizeof(data), &data_len, addr) || data_len < 1)) {
 		LOGWARNING("Failed to decode bech32 address %s in segaddress_to_txn", addr);
 		return 0;
 	}
+	/* Only what BIP141/173 allow, which also keeps the script within
+	 * 42 bytes for callers: version 0 to 16, a program of 2 to 40 bytes,
+	 * 20 or 32 for version 0, and fewer than 5 padding bits, all zero */
+	padbits = (data_len - 1) * 5 % 8;
+	if (unlikely(data[0] > 16 || padbits > 4 ||
+		     (data[data_len - 1] & ((1 << padbits) - 1)))) {
+		LOGWARNING("Invalid witness version or padding in address %s", addr);
+		return 0;
+	}
+	convert_bits(witdata, &witdata_len, data + 1, data_len - 1);
+	if (unlikely(witdata_len < 2 || witdata_len > 40 ||
+		     (!data[0] && witdata_len != 20 && witdata_len != 32))) {
+		LOGWARNING("Invalid witness program length %d in address %s", witdata_len, addr);
+		return 0;
+	}
 	p2h[0] = data[0];
 	/* Witness version is > 0 */
 	if (p2h[0])
 		p2h[0] += 0x50;
-	convert_bits(witdata, &witdata_len, data + 1, data_len - 1);
 	p2h[1] = witdata_len;
+	memcpy(&p2h[2], witdata, witdata_len);
 	return witdata_len + 2;
 }
 
@@ -1892,13 +2117,19 @@ const char *bch_get_cashaddr_prefix(void)
 }
 
 /* A cashaddr-shaped string is either "<known-prefix>:<payload>" or, if
- * prefixless, exactly 42 characters long -- the fixed length of a 20-byte
- * hash160 cashaddr payload (34 data + 8 checksum characters). Charset and
- * case-consistency are left to cashaddr_decode_checked(); legacy Base58Check
- * addresses (25-35 chars, mixed case, no ':') never match this shape. */
-static bool bch_addr_is_cashaddr_shaped(const char *addr)
+ * prefixless, exactly as long as a bare cashaddr of a supported hash size:
+ * 42 characters for a 20-byte hash (34 data + 8 checksum characters) or 61
+ * for a 32-byte P2SH32 hash (53 + 8). Charset and case-consistency are left
+ * to cashaddr_decode_checked(); legacy Base58Check addresses (25-35 chars,
+ * mixed case, no ':') never match this shape. */
+bool bch_addr_is_cashaddr_shaped(const char *addr)
 {
-	const char *colon = strchr(addr, ':');
+	const char *colon;
+	size_t len;
+
+	if (unlikely(!addr))
+		return false;
+	colon = strchr(addr, ':');
 
 	if (colon) {
 		size_t prefix_len = colon - addr;
@@ -1907,7 +2138,8 @@ static bool bch_addr_is_cashaddr_shaped(const char *addr)
 		       (prefix_len == 7 && strncasecmp(addr, "bchtest", 7) == 0) ||
 		       (prefix_len == 6 && strncasecmp(addr, "bchreg", 6) == 0);
 	}
-	return strlen(addr) == 42;
+	len = strlen(addr);
+	return len == CASHADDR_BARE_LEN_HASH160 || len == CASHADDR_BARE_LEN_HASH256;
 }
 
 static const char bch_b58_alphabet[] =
@@ -1980,34 +2212,58 @@ static bch_addr_type_t bch_classify_legacy(const char *addr, const char *cashadd
 }
 
 bch_addr_type_t bch_classify_address(const char *addr, const char *cashaddr_prefix,
-				      uint8_t hash160[20])
+				      uint8_t hash[CASHADDR_HASH_MAX], size_t *hash_len)
 {
-	if (unlikely(!addr || !cashaddr_prefix || !hash160))
+	if (unlikely(!addr || !cashaddr_prefix || !hash || !hash_len))
 		return BCH_ADDR_INVALID;
 
+	*hash_len = 0;
 	if (bch_addr_is_cashaddr_shaped(addr)) {
+		size_t len = 0;
 		bool is_p2sh = false;
 
-		if (cashaddr_decode_checked(addr, cashaddr_prefix, hash160, &is_p2sh))
+		if (!cashaddr_decode_checked(addr, cashaddr_prefix, hash, &len, &is_p2sh))
+			return BCH_ADDR_INVALID;
+		*hash_len = len;
+		if (len == 20)
 			return is_p2sh ? BCH_ADDR_CASHADDR_P2SH : BCH_ADDR_CASHADDR_P2PKH;
+		if (len == 32 && is_p2sh)
+			return BCH_ADDR_CASHADDR_P2SH32;
+		*hash_len = 0;
 		return BCH_ADDR_INVALID;
 	}
 
-	return bch_classify_legacy(addr, cashaddr_prefix, hash160);
+	/* Legacy Base58Check only ever carries a 20-byte hash */
+	{
+		bch_addr_type_t type = bch_classify_legacy(addr, cashaddr_prefix, hash);
+
+		if (type != BCH_ADDR_INVALID)
+			*hash_len = 20;
+		return type;
+	}
 }
 
 int bch_address_to_script(char *out, const char *addr, const char *cashaddr_prefix)
 {
-	uint8_t hash160[20];
-	bch_addr_type_t type = bch_classify_address(addr, cashaddr_prefix, hash160);
+	uint8_t hash[CASHADDR_HASH_MAX];
+	size_t hash_len = 0;
+	bch_addr_type_t type = bch_classify_address(addr, cashaddr_prefix, hash, &hash_len);
 
 	switch (type) {
 	case BCH_ADDR_CASHADDR_P2PKH:
 	case BCH_ADDR_LEGACY_P2PKH:
-		return hash160_to_p2pkh_script((uint8_t *)out, hash160);
+		if (hash_len != 20)
+			return 0;
+		return hash160_to_p2pkh_script((uint8_t *)out, hash);
 	case BCH_ADDR_CASHADDR_P2SH:
 	case BCH_ADDR_LEGACY_P2SH:
-		return hash160_to_p2sh_script((uint8_t *)out, hash160);
+		if (hash_len != 20)
+			return 0;
+		return hash160_to_p2sh_script((uint8_t *)out, hash);
+	case BCH_ADDR_CASHADDR_P2SH32:
+		if (hash_len != 32)
+			return 0;
+		return hash256_to_p2sh32_script((uint8_t *)out, hash);
 	case BCH_ADDR_INVALID:
 	default:
 		return 0;
@@ -2202,13 +2458,43 @@ static bool bech32_encode(char *out, const size_t outsz, const char *hrp,
 	return true;
 }
 
+/* The CashAddr network prefix ref belongs to: its own prefix when it carries
+ * one of the three, else the one a bare ref checksums against, else the
+ * process-wide active prefix. */
+static const char *cashaddr_prefix_of(const char *ref)
+{
+	static const char *const prefixes[] = { "bitcoincash", "bchtest", "bchreg" };
+	uint8_t hash[CASHADDR_HASH_MAX];
+	size_t i, hash_len;
+	bool is_p2sh;
+
+	if (ref && *ref) {
+		const char *colon = strchr(ref, ':');
+
+		for (i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
+			size_t plen = strlen(prefixes[i]);
+
+			if (colon) {
+				if ((size_t)(colon - ref) == plen && !strncasecmp(ref, prefixes[i], plen))
+					return prefixes[i];
+			} else if (bch_addr_is_cashaddr_shaped(ref) &&
+				   cashaddr_decode_checked(ref, prefixes[i], hash, &hash_len, &is_p2sh)) {
+				return prefixes[i];
+			}
+		}
+	}
+	return bch_get_cashaddr_prefix();
+}
+
 /* Convert a standard scriptPubKey back to the address that it pays, the inverse
  * of address_to_txn(). A script does not say which chain it belongs to, so the
  * chain is taken from ref, an address we already know (typically our own payout
  * address); mainnet is assumed if ref is not an address, or is one on mainnet.
+ * A P2SH32 script has no legacy form, so it is rendered as a CashAddr on the
+ * network ref names (or the active network if ref names none).
  * Returns false, and leaves addr untouched, for anything that is not P2PKH,
- * P2SH or a witness program - only ever used for logging, so callers can fall
- * back to the hex. */
+ * P2SH, P2SH32 or a witness program - only ever used for logging, so callers
+ * can fall back to the hex. */
 bool txn_to_address(char *addr, const size_t alen, const uchar *script, const int slen,
 		    const char *ref)
 {
@@ -2246,6 +2532,9 @@ bool txn_to_address(char *addr, const size_t alen, const uchar *script, const in
 		return b58check_encode(addr, alen, p2pkh, script + 3);
 	if (slen == 23 && script[0] == 0xa9 && script[1] == 0x14 && script[22] == 0x87)
 		return b58check_encode(addr, alen, p2sh, script + 2);
+	/* P2SH32: OP_HASH256 <32> OP_EQUAL */
+	if (slen == 35 && script[0] == 0xaa && script[1] == 0x20 && script[34] == 0x87)
+		return cashaddr_encode(addr, alen, cashaddr_prefix_of(ref), true, script + 2, 32);
 
 	/* Witness program: version opcode, then a single 2-40 byte push. */
 	if (slen < 4)

@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
-  "checked_at_utc": "2026-11-22T12:00:00Z",
+  "checked_at_utc": "2026-12-07T15:00:00Z",
   "source": "https://blocksniper.ai/miner/qqnwep7p0802q2e4mpkeze7afer9zj3l8qryyg3chh",
   "source_block_count": 21,
   "already_in_archived_snapshot": 12,
-  "count": 58,
+  "count": 62,
   "method": "Fifty-eight additional heights, excluding the 81-block archive: nine from the public miner history and forty-nine heights from the reference deployment's solve logs (974043, and 974758 to 978349). Each mainchain header, coinbase, pool tag and gross reward verified via the public BCH API. Solve excerpts redacted to an event allowlist. The first nine were recovered from immutable BlockSniper audit logs, checked against SHA-256 sidecars and database hashes, and valued with saved production price observations. The forty-nine solve-log excerpts have no sidecar or database hash in this snapshot (those integrity fields are null) and are valued with the documented historical Coinbase minute-candle fallback. Software attribution comes from the operator.",
   "blocks": [
     {
@@ -2537,13 +2537,185 @@
         "method": "Historical exchange fallback: no saved BlockSniper price snapshot is available in this evidence collection for this block. Close of the last completed, nonzero-volume Coinbase BCH/USD minute candle at or before the block-header timestamp, from https://api.coinbase.com/api/v3/brokerage/market/products/BCH-USD/candles?start=1795282800&end=1795286400&granularity=ONE_MINUTE&limit=100; gross coinbase reward multiplied by that price, rounded half-up to cents."
       },
       "software_attribution": "Operator-confirmed release running on the reference deployment for these solves; chain data does not attest the binary."
+    },
+    {
+      "height": 978452,
+      "hash": "000000000000000001c1f5e06430ecb68e0bd9e3be173b63ee0b3bab263b6e40",
+      "block_time_utc": "2026-11-22T08:52:15Z",
+      "mainchain": true,
+      "coinbase_txid": "b6120a4612dc738be0e25b27698040f4e3d668c84f440c1509e72d0a1233d701",
+      "coinbase_script_hex": "0314ee0e2f426c6f636b536e697065722e61692f20414920536d61727420536f6c6f204d696e696e67000409ad026b04f62d05080c4fbdfa6a0800010000000000",
+      "recognized_tags": [
+        "BlockSniper.ai"
+      ],
+      "reward_satoshis": 312663723,
+      "coinbase_outputs_satoshis": [
+        306410449,
+        6253274
+      ],
+      "subsidy_satoshis": 312500000,
+      "fees_satoshis": 163723,
+      "gross_reward_bch": "3.12663723",
+      "block_api": "https://api.blockchain.info/haskoin-store/bch/block/height/978452",
+      "coinbase_api": "https://api.blockchain.info/haskoin-store/bch/transaction/b6120a4612dc738be0e25b27698040f4e3d668c84f440c1509e72d0a1233d701",
+      "explorer": "https://www.blockchain.com/explorer/blocks/bch/978452",
+      "pool_explorer": "https://blocksniper.ai/block/978452",
+      "software": "CashStratum v1.8.0",
+      "solve_excerpt": "logs/978452-context.log",
+      "historical_value_usd": "613.51",
+      "solve_excerpt_sha256": "e305239325b93f9eb6cd727808b83f34700bcfb70ef7e9081fd44c12aa50a88f",
+      "original_solve_excerpt_sha256": "2030a64b911bd5ce44ffed58636ad00ad8a8ea4f874ea73f6966c4cda510774c",
+      "source_integrity": {
+        "sidecar_sha256_matches": null,
+        "database_sha256_matches": null,
+        "redaction": "Strict event allowlist. Finder identity redacted; all other messages replaced. Timestamps and event order retained."
+      },
+      "valuation": {
+        "gross_reward_bch": "3.12663723",
+        "bch_usd": "196.22",
+        "gross_value_usd": "613.51",
+        "price_observed_at_utc": "2026-11-22T08:51:00Z",
+        "price_source": "Coinbase BCH-USD",
+        "price_quality": "completed_minute_candle",
+        "method": "Historical exchange fallback: no saved BlockSniper price snapshot is available in this evidence collection for this block. Close of the last completed, nonzero-volume Coinbase BCH/USD minute candle at or before the block-header timestamp, from https://api.coinbase.com/api/v3/brokerage/market/products/BCH-USD/candles?start=1795333920&end=1795337520&granularity=ONE_MINUTE&limit=100; gross coinbase reward multiplied by that price, rounded half-up to cents."
+      },
+      "software_attribution": "Operator-confirmed release running on the reference deployment for these solves; chain data does not attest the binary."
+    },
+    {
+      "height": 978761,
+      "hash": "00000000000000000183293062884690079134f4afffa05f2d5ebaee025c362c",
+      "block_time_utc": "2026-11-24T13:38:08Z",
+      "mainchain": true,
+      "coinbase_txid": "dfa9c9119bc1fd5b771e4963579a213a73d7f359ec4c45e3c759385a7b83dc10",
+      "coinbase_script_hex": "0349ef0e2f426c6f636b536e697065722e61692f20414920536d61727420536f6c6f204d696e696e6700044093056b045bd62f160c3e61046bcdce66693db5fc00",
+      "recognized_tags": [
+        "BlockSniper.ai"
+      ],
+      "reward_satoshis": 312940034,
+      "coinbase_outputs_satoshis": [
+        306681234,
+        6258800
+      ],
+      "subsidy_satoshis": 312500000,
+      "fees_satoshis": 440034,
+      "gross_reward_bch": "3.12940034",
+      "block_api": "https://api.blockchain.info/haskoin-store/bch/block/height/978761",
+      "coinbase_api": "https://api.blockchain.info/haskoin-store/bch/transaction/dfa9c9119bc1fd5b771e4963579a213a73d7f359ec4c45e3c759385a7b83dc10",
+      "explorer": "https://www.blockchain.com/explorer/blocks/bch/978761",
+      "pool_explorer": "https://blocksniper.ai/block/978761",
+      "software": "CashStratum v1.8.0",
+      "solve_excerpt": "logs/978761-context.log",
+      "historical_value_usd": "619.03",
+      "solve_excerpt_sha256": "a2de8480b3ec57327f08d8f4398e7acc57b6df0451a3d137f0a74ba85484328b",
+      "original_solve_excerpt_sha256": "ca03850705c76bf84d5d6aabf05dae46e9609ea4355e35df39bbe7d5f913a996",
+      "source_integrity": {
+        "sidecar_sha256_matches": null,
+        "database_sha256_matches": null,
+        "redaction": "Strict event allowlist. Finder identity redacted; all other messages replaced. Timestamps and event order retained."
+      },
+      "valuation": {
+        "gross_reward_bch": "3.12940034",
+        "bch_usd": "197.81",
+        "gross_value_usd": "619.03",
+        "price_observed_at_utc": "2026-11-24T13:37:00Z",
+        "price_source": "Coinbase BCH-USD",
+        "price_quality": "completed_minute_candle",
+        "method": "Historical exchange fallback: no saved BlockSniper price snapshot is available in this evidence collection for this block. Close of the last completed, nonzero-volume Coinbase BCH/USD minute candle at or before the block-header timestamp, from https://api.coinbase.com/api/v3/brokerage/market/products/BCH-USD/candles?start=1795523880&end=1795527480&granularity=ONE_MINUTE&limit=100; gross coinbase reward multiplied by that price, rounded half-up to cents."
+      },
+      "software_attribution": "Operator-confirmed release running on the reference deployment for these solves; chain data does not attest the binary."
+    },
+    {
+      "height": 978915,
+      "hash": "000000000000000000688de5afc816f03e21eba9a3ac276397096d88b846ab65",
+      "block_time_utc": "2026-11-25T11:25:34Z",
+      "mainchain": true,
+      "coinbase_txid": "4b117f12e7c90218cc5e97693303c4ffd4b34ecee938af83e5c68ba28c47e587",
+      "coinbase_script_hex": "03e3ef0e2f426c6f636b536e697065722e61692f20414920536d61727420536f6c6f204d696e696e670004aec5066b048723270c0ca19c066b0751833397000017",
+      "recognized_tags": [
+        "BlockSniper.ai"
+      ],
+      "reward_satoshis": 312500746,
+      "coinbase_outputs_satoshis": [
+        306250732,
+        6250014
+      ],
+      "subsidy_satoshis": 312500000,
+      "fees_satoshis": 746,
+      "gross_reward_bch": "3.12500746",
+      "block_api": "https://api.blockchain.info/haskoin-store/bch/block/height/978915",
+      "coinbase_api": "https://api.blockchain.info/haskoin-store/bch/transaction/4b117f12e7c90218cc5e97693303c4ffd4b34ecee938af83e5c68ba28c47e587",
+      "explorer": "https://www.blockchain.com/explorer/blocks/bch/978915",
+      "pool_explorer": "https://blocksniper.ai/block/978915",
+      "software": "CashStratum v1.9.0",
+      "solve_excerpt": "logs/978915-context.log",
+      "historical_value_usd": "608.00",
+      "solve_excerpt_sha256": "5d5a221d9e0baeef70db1550ef77f40d1e0b3a2984dc5207fd71936cf20ed12a",
+      "original_solve_excerpt_sha256": "16e5f68c75b4ec110a73907c08094f89f1256b411ab30d4bba701e37ac56b2bf",
+      "source_integrity": {
+        "sidecar_sha256_matches": null,
+        "database_sha256_matches": null,
+        "redaction": "Strict event allowlist. Finder identity redacted; all other messages replaced. Timestamps and event order retained."
+      },
+      "valuation": {
+        "gross_reward_bch": "3.12500746",
+        "bch_usd": "194.56",
+        "gross_value_usd": "608.00",
+        "price_observed_at_utc": "2026-11-25T11:24:00Z",
+        "price_source": "Coinbase BCH-USD",
+        "price_quality": "completed_minute_candle",
+        "method": "Historical exchange fallback: no saved BlockSniper price snapshot is available in this evidence collection for this block. Close of the last completed, nonzero-volume Coinbase BCH/USD minute candle at or before the block-header timestamp, from https://api.coinbase.com/api/v3/brokerage/market/products/BCH-USD/candles?start=1795602300&end=1795605900&granularity=ONE_MINUTE&limit=100; gross coinbase reward multiplied by that price, rounded half-up to cents."
+      },
+      "software_attribution": "Operator-confirmed release running on the reference deployment for these solves; chain data does not attest the binary."
+    },
+    {
+      "height": 979777,
+      "hash": "0000000000000000011ebb5c202dc1e5921d22c8ec845260913319c083673fb7",
+      "block_time_utc": "2026-12-01T09:45:56Z",
+      "mainchain": true,
+      "coinbase_txid": "d725b2c5a7d308ca98cc9c445a65e1661432a1c82f879e6a4687e177f9ec40e2",
+      "coinbase_script_hex": "0341f30e2f426c6f636b536e697065722e61692f20414920536d61727420536f6c6f204d696e696e67000454970e6b04c811e2120c5dd4066b5001000000000000",
+      "recognized_tags": [
+        "BlockSniper.ai"
+      ],
+      "reward_satoshis": 312505760,
+      "coinbase_outputs_satoshis": [
+        306255645,
+        6250115
+      ],
+      "subsidy_satoshis": 312500000,
+      "fees_satoshis": 5760,
+      "gross_reward_bch": "3.12505760",
+      "block_api": "https://api.blockchain.info/haskoin-store/bch/block/height/979777",
+      "coinbase_api": "https://api.blockchain.info/haskoin-store/bch/transaction/d725b2c5a7d308ca98cc9c445a65e1661432a1c82f879e6a4687e177f9ec40e2",
+      "explorer": "https://www.blockchain.com/explorer/blocks/bch/979777",
+      "pool_explorer": "https://blocksniper.ai/block/979777",
+      "software": "CashStratum v1.9.0",
+      "solve_excerpt": "logs/979777-context.log",
+      "historical_value_usd": "676.98",
+      "solve_excerpt_sha256": "dc156feb78ea5ecca9ea3f25d1994d345c0fb87849e4d9d9a140f88ab3fd14db",
+      "original_solve_excerpt_sha256": "e52f34f8c68bf67707432f0c5bdc83c8e28045bc0465eeb3eb5539153d9c28d6",
+      "source_integrity": {
+        "sidecar_sha256_matches": null,
+        "database_sha256_matches": null,
+        "redaction": "Strict event allowlist. Finder identity redacted; all other messages replaced. Timestamps and event order retained."
+      },
+      "valuation": {
+        "gross_reward_bch": "3.12505760",
+        "bch_usd": "216.63",
+        "gross_value_usd": "676.98",
+        "price_observed_at_utc": "2026-12-01T09:44:00Z",
+        "price_source": "Coinbase BCH-USD",
+        "price_quality": "completed_minute_candle",
+        "method": "Historical exchange fallback: no saved BlockSniper price snapshot is available in this evidence collection for this block. Close of the last completed, nonzero-volume Coinbase BCH/USD minute candle at or before the block-header timestamp, from https://api.coinbase.com/api/v3/brokerage/market/products/BCH-USD/candles?start=1796114700&end=1796118300&granularity=ONE_MINUTE&limit=100; gross coinbase reward multiplied by that price, rounded half-up to cents."
+      },
+      "software_attribution": "Operator-confirmed release running on the reference deployment for these solves; chain data does not attest the binary."
     }
   ],
-  "evidence_updated_at_utc": "2026-11-22T12:00:00Z",
+  "evidence_updated_at_utc": "2026-12-07T15:00:00Z",
   "summary": {
-    "gross_reward_bch": "181.35094731",
-    "historical_gross_value_usd": "48569.10",
-    "solve_logs": 58,
+    "gross_reward_bch": "193.85704994",
+    "historical_gross_value_usd": "51086.62",
+    "solve_logs": 62,
     "saved_database_prices": 9
   }
 }

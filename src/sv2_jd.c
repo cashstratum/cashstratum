@@ -35,6 +35,7 @@
 #include "generator.h"
 #include "connector.h"
 #include "uthash.h"
+#include "utlist.h"
 #include "sv2_codec.h"
 #include "sv2_cb.h"
 #include "sv2_jd.h"
@@ -50,6 +51,13 @@
 
 #define SV2_JD_TOKEN_BYTES		16
 #define SV2_JD_MAX_TOKENS_PER_MIN	20
+/* Allocations waiting for bitcoind to validate an address. A client can only
+ * have as many as it could be given tokens for. */
+#define SV2_JD_MAX_DEFERRED_CLIENT	SV2_JD_MAX_TOKENS_PER_MIN
+#define SV2_JD_MAX_DEFERRED_GLOBAL	1024
+/* More than the largest AllocateMiningJobToken, whose identity is at most 255
+ * bytes */
+#define SV2_JD_MAX_ALLOCATE_PAYLOAD	512
 #define SV2_JD_MAX_DECLARES_PER_MIN	30
 /*
  * Token lifetime. JDC keeps allocated tokens in a FIFO and may pop an
@@ -57,11 +65,16 @@
  * TTL races with concurrent Allocate (which runs expire_old_tokens) and
  * yields invalid-mining-job-token → SRI JDC treats that as malicious and
  * tears down the session. Keep undeclared tokens alive long enough for
- * the client queue; declared tokens only need a rebuild window.
+ * the client queue. Declared-token metadata has a separate TTL from
+ * the bounded reconstruction history; the latest snapshot never expires.
  */
 #define SV2_JD_TOKEN_TTL_UNDECLARED_SECS	7200	/* 2h unused/queued */
-#define SV2_JD_TOKEN_TTL_DECLARED_SECS	3600	/* 1h after checkBlock OK */
+#define SV2_JD_TOKEN_TTL_DECLARED_SECS	3600	/* 1h metadata, except latest */
 #define SV2_JD_MAX_TOKENS_GLOBAL	4096
+/* Tokens clients from any one address may hold, so connecting from one
+ * address many times can't fill the whole table with tokens that can't be
+ * reclaimed */
+#define SV2_JD_MAX_SOURCE_TOKENS	512
 #define SV2_JD_MAX_TOKEN_SNAPSHOT_BYTES_GLOBAL	(512ULL << 20) /* 512 MiB */
 #define SV2_JD_MAX_TOKEN_SNAPSHOT_BYTES_CLIENT	(64ULL << 20)  /* 64 MiB */
 #define SV2_JD_DEFAULT_ENONCE_LEN	8
@@ -76,13 +89,18 @@
 #define SV2_JD_CHECKBLOCK_MAX_INFLIGHT	4
 /* Max enonce-length checkBlock attempts per declare (derived, then conf). */
 #define SV2_JD_ENONCE_MAX_TRIES		2
-/* Recent declared tokens to try on PushSolution (no token on wire). */
+/* Retained snapshots per connection, also tried on PushSolution.
+ * Spec 6.4.9 requires only the latest successful declaration; keep a small
+ * history for solutions racing with replacement jobs. */
 #define SV2_JD_PUSH_TOKEN_CANDIDATES	8
 /* Coalesce identical declare templates for this many seconds. */
 #define SV2_JD_COALESCE_TTL_SECS	120
 #define SV2_JD_COALESCE_MAX		256
 /* Drop pending ProvideMissing waits that never complete. */
 #define SV2_JD_PENDING_TTL_SECS		300
+/* A declare may ask for missing transactions this many times, and only again
+ * when the last answer provided some of them. */
+#define SV2_JD_MAX_MISSING_ROUNDS	3
 /* Bound in-flight ProvideMissing state (memory / incomplete declares). */
 #define SV2_JD_MAX_PENDING_GLOBAL	128
 #define SV2_JD_MAX_PENDING_PER_CLIENT	8
@@ -92,11 +110,10 @@
 static void fill_random(uint8_t *buf, size_t len)
 {
 	/* libsodium is linked for SV2 Noise; never fall back to libc random(). */
-	if (sodium_init() < 0) {
-		LOGERR("SV2 JD sodium_init failed — token RNG unavailable");
-		memset(buf, 0, len);
-		return;
-	}
+	/* Tokens must be unguessable, and identical ones would have
+	 * token_fill_unique_locked() look for a new one forever */
+	if (sodium_init() < 0)
+		quit(1, "SV2 JD sodium_init failed, no random tokens");
 	randombytes_buf(buf, len);
 }
 
@@ -128,10 +145,14 @@ struct sv2_jd_client {
 	 * identity is separate from the mining connection's user_identity and
 	 * nothing cross-checks them, so an operator needs to see both. */
 	bool user_logged;
+	int deferred_allocs;	/* waiting for bitcoind to validate an address */
 	time_t alloc_window_start;
 	int alloc_count;
 	time_t declare_window_start;
 	int declare_count;
+	time_t push_window;
+	unsigned int push_count;
+	bool push_pending;
 	/* refs: 1 while hashed; +1 per outstanding user outside the lock */
 	int refs;
 };
@@ -165,16 +186,25 @@ struct sv2_jd_pending {
 	/* Positions still missing (shrunk as cache fills) */
 	uint16_t *missing;
 	uint16_t missing_count;
+	uint8_t missing_rounds;	/* ProvideMissingTransactions sent */
 	bool awaiting_missing;
+	/* The token's payout script, which every coinbase this declare could
+	 * be validated as must fund. None if payout_script_len is 0. */
+	uint8_t payout_script[255];
+	uint8_t payout_script_len;
 };
 
 struct sv2_jd_token {
 	UT_hash_handle hh;
+	struct sv2_jd_token *client_prev, *client_next;	/* Its client's tokens */
 	uint8_t token[SV2_MAX_JOB_TOKEN];
 	uint8_t token_len;
-	int64_t client_id;
+	int64_t client_id;	/* Fixed once hashed */
+	struct jd_source *source;	/* Its client's address, fixed once hashed */
 	char user_identifier[SV2_MAX_STR_LEN + 1];
 	time_t created;
+	unsigned int job_refs;	/* mining slots and queued shares pin material */
+	bool orphaned;		/* JDS disconnected; free after the last job */
 	bool declared;		/* checkBlock accepted; material is then immutable */
 	uint32_t version;
 	uint16_t wtxid_count;
@@ -197,16 +227,41 @@ struct sv2_jd_token {
 	uint32_t *tx_lens;
 	/* All heap material retained by this declaration (budget accounting). */
 	uint64_t snapshot_bytes;
+	uint64_t snapshot_order; /* declaration order, not allocation time */
+	bool have_custom_commitment;
+	uint8_t coinbase_zero_txid[32], merkle_zero_root[32];
+	uint8_t coinbase_path[32][32], coinbase_path_len;
+	bool latest_snapshot;
 	uint8_t enonce_len;	/* enonce size that passed checkBlock */
 };
 
 /* Forward decls (after struct; used before definition). */
+static bool pending_funds_payout(const struct sv2_jd_pending *pend, uint8_t enonce_len,
+				 bool *parse_ok);
 static void free_token_locked(struct sv2_jd_token *t);
 static void free_tx_snapshot(uint8_t **raws, uint32_t *lens, uint16_t count);
 static void free_jd_pending_fields(struct sv2_jd_pending *p);
 
 static struct sv2_jd_client *jd_clients;
 static struct sv2_jd_token *jd_tokens;
+
+/* Each client's tokens, so finding them doesn't mean looking through every
+ * token. Kept apart from struct sv2_jd_client, as pinned tokens can outlive
+ * their client. Only token_hash_locked() and token_unhash_locked() change it. */
+struct jd_client_tokens {
+	UT_hash_handle hh;
+	int64_t client_id;
+	struct sv2_jd_token *head;
+};
+static struct jd_client_tokens *jd_client_tokens;
+
+/* How many tokens clients from each address hold, under jd_lock */
+struct jd_source {
+	UT_hash_handle hh;
+	char address[INET6_ADDRSTRLEN];
+	unsigned int tokens;
+};
+static struct jd_source *jd_sources;
 static struct sv2_tx_cache_ent *tx_cache;
 static struct sv2_jd_coalesce *jd_coalesce;
 static struct sv2_jd_pending *pending_declares; /* simple linked list */
@@ -216,6 +271,85 @@ static int jd_token_count;
 static int tx_cache_count;
 static uint64_t tx_cache_bytes;
 static uint64_t jd_token_snapshot_bytes;
+static uint64_t jd_snapshot_order;
+
+/* Caller holds jd_lock. The first of a client's tokens, following client_next */
+static struct sv2_jd_token *client_tokens_locked(int64_t client_id)
+{
+	struct jd_client_tokens *ct;
+
+	HASH_FIND_I64(jd_client_tokens, &client_id, ct);
+	return ct ? ct->head : NULL;
+}
+
+/* Caller holds jd_lock. Whether client_id is still connected. */
+static bool client_id_live_locked(int64_t client_id)
+{
+	struct sv2_jd_client *c;
+
+	HASH_FIND_I64(jd_clients, &client_id, c);
+	return c != NULL;
+}
+
+/* Caller holds jd_lock. The address client_id connected from, as a source
+ * of tokens, if it has any. */
+static struct jd_source *client_source_locked(int64_t client_id, bool create)
+{
+	struct sv2_jd_client *c;
+	const char *address = "";
+	struct jd_source *src;
+
+	HASH_FIND_I64(jd_clients, &client_id, c);
+	if (c)
+		address = c->address;
+	HASH_FIND_STR(jd_sources, address, src);
+	if (!src && create) {
+		src = ckzalloc(sizeof(*src));
+		snprintf(src->address, sizeof(src->address), "%s", address);
+		HASH_ADD_STR(jd_sources, address, src);
+	}
+	return src;
+}
+
+/* Caller holds jd_lock. Add a token to the table and its client's list. */
+static void token_hash_locked(struct sv2_jd_token *tok)
+{
+	struct jd_client_tokens *ct;
+
+	HASH_ADD(hh, jd_tokens, token, SV2_JD_TOKEN_BYTES, tok);
+	jd_token_count++;
+	tok->source = client_source_locked(tok->client_id, true);
+	tok->source->tokens++;
+	HASH_FIND_I64(jd_client_tokens, &tok->client_id, ct);
+	if (!ct) {
+		ct = ckzalloc(sizeof(*ct));
+		ct->client_id = tok->client_id;
+		HASH_ADD_I64(jd_client_tokens, client_id, ct);
+	}
+	DL_APPEND2(ct->head, tok, client_prev, client_next);
+}
+
+/* Caller holds jd_lock. */
+static void token_unhash_locked(struct sv2_jd_token *tok)
+{
+	struct jd_client_tokens *ct;
+
+	HASH_DEL(jd_tokens, tok);
+	jd_token_count--;
+	if (likely(tok->source) && !--tok->source->tokens) {
+		HASH_DEL(jd_sources, tok->source);
+		dealloc(tok->source);
+	}
+	tok->source = NULL;
+	HASH_FIND_I64(jd_client_tokens, &tok->client_id, ct);
+	if (likely(ct)) {
+		DL_DELETE2(ct->head, tok, client_prev, client_next);
+		if (!ct->head) {
+			HASH_DEL(jd_client_tokens, ct);
+			dealloc(ct);
+		}
+	}
+}
 static int jd_coalesce_count;
 /* In-flight checkBlock calls (global); not under jd_lock during IPC wait. */
 static mutex_t jd_cb_lock;
@@ -234,13 +368,20 @@ static pthread_once_t jd_validate_once = PTHREAD_ONCE_INIT;
  */
 static ckmsgq_t *jd_submit_q;
 static pthread_once_t jd_submit_once = PTHREAD_ONCE_INIT;
+static ckmsgq_t *jd_allocq;
+static pthread_once_t jd_allocq_once = PTHREAD_ONCE_INIT;
+static int jd_deferred_allocs; /* Under jd_lock */
+
+#define SV2_JD_PUSH_MAX_INFLIGHT 4
+#define SV2_JD_PUSH_RATE 4
+static unsigned int jd_push_inflight; /* under jd_lock */
 
 struct jd_submit_job {
-	uint8_t *block;
-	size_t blen;
-	int64_t client_id;
-	char who[SV2_MAX_STR_LEN + 1];
+	struct sv2_push_solution sol;
+	struct sv2_jd_client *client;
 };
+
+static void process_push_solution(struct jd_submit_job *job);
 
 /* Lightweight operator metrics (process lifetime). */
 static struct {
@@ -287,14 +428,25 @@ static void pending_shrink_locked(void)
 	}
 }
 
-/* Hash of declare template identity + tip prevhash (must re-validate on tip). */
-static void template_hash(const struct sv2_jd_pending *pend, uint8_t out[32])
+/* The current tip's previous block hash, or zeros without one */
+static void jd_tip_prev(uint8_t prev[32])
+{
+	uint32_t tip_ver, tip_ntime, tip_nbits;
+
+	if (!stratifier_sv2_tip_for_jd(&tip_ver, &tip_ntime, &tip_nbits, prev))
+		memset(prev, 0, 32);
+}
+
+/* Hash of declare template identity + tip prevhash (must re-validate on tip).
+ * prev is from jd_tip_prev(), which is cheap to compare to see if the tip has
+ * moved since, rather than hashing the whole template again. */
+static void template_hash(const struct sv2_jd_pending *pend, const uint8_t prev[32],
+			  uint8_t out[32])
 {
 	size_t n = 4 + 32 + pend->coinbase_tx_prefix_len + pend->coinbase_tx_suffix_len +
 		   (size_t)pend->wtxid_count * 32;
 	uint8_t *buf, *p;
-	uint32_t le, tip_ver, tip_ntime, tip_nbits;
-	uint8_t prevhash_hdr[32];
+	uint32_t le;
 
 	buf = ckalloc(n ? n : 1);
 	p = buf;
@@ -302,10 +454,7 @@ static void template_hash(const struct sv2_jd_pending *pend, uint8_t out[32])
 	memcpy(p, &le, 4);
 	p += 4;
 	/* Scope coalesce to current tip so we never skip checkBlock across tips */
-	if (stratifier_sv2_tip_for_jd(&tip_ver, &tip_ntime, &tip_nbits, prevhash_hdr))
-		memcpy(p, prevhash_hdr, 32);
-	else
-		memset(p, 0, 32);
+	memcpy(p, prev, 32);
 	p += 32;
 	if (pend->coinbase_tx_prefix_len) {
 		memcpy(p, pend->coinbase_tx_prefix, pend->coinbase_tx_prefix_len);
@@ -456,9 +605,12 @@ void sv2_jd_note_client(int64_t client_id, const char *address, int server)
 
 	if (!c)
 		return;
+	/* Read by other threads under jd_lock */
+	mutex_lock(&jd_lock);
 	if (address)
 		snprintf(c->address, sizeof(c->address), "%s", address);
 	c->server = server;
+	mutex_unlock(&jd_lock);
 	client_put(c);
 }
 
@@ -476,10 +628,8 @@ void sv2_jd_drop_client(int64_t client_id)
 		HASH_DEL(jd_clients, c);
 		client_unref_locked(c);
 	}
-	HASH_ITER(hh, jd_tokens, t, tmp) {
-		if (t->client_id == client_id)
-			free_token_locked(t);
-	}
+	DL_FOREACH_SAFE2(client_tokens_locked(client_id), t, tmp, client_next)
+		free_token_locked(t);
 	for (i = 0; i < pending_n; ) {
 		if (pending_declares[i].client_id == client_id) {
 			free_jd_pending_fields(&pending_declares[i]);
@@ -518,23 +668,71 @@ void sv2_jd_drop_all(void)
 		LOGNOTICE("SV2 JD drop_all: clients=%d tokens=%d", ncli, ntok);
 }
 
+/* Caller holds jd_lock. Preserve token authorization when retiring material. */
+static void free_token_snapshot_locked(struct sv2_jd_token *t)
+{
+	if (t->job_refs)
+		return;
+	if (jd_token_snapshot_bytes >= t->snapshot_bytes)
+		jd_token_snapshot_bytes -= t->snapshot_bytes;
+	else
+		jd_token_snapshot_bytes = 0;
+	dealloc(t->coinbase_tx_prefix);
+	dealloc(t->coinbase_tx_suffix);
+	free_tx_snapshot(t->tx_raws, t->tx_lens, t->wtxid_count);
+	dealloc(t->wtxid_list);
+	t->coinbase_tx_prefix = NULL;
+	t->coinbase_tx_suffix = NULL;
+	t->tx_raws = NULL;
+	t->tx_lens = NULL;
+	t->wtxid_list = NULL;
+	t->coinbase_tx_prefix_len = t->coinbase_tx_suffix_len = 0;
+	t->wtxid_count = 0;
+	t->snapshot_bytes = t->snapshot_order = 0;
+	t->latest_snapshot = false;
+}
+
 /* Caller holds jd_lock. */
 static void free_token_locked(struct sv2_jd_token *t)
 {
 	if (!t)
 		return;
-	HASH_DEL(jd_tokens, t);
-	jd_token_count--;
-	if (jd_token_snapshot_bytes >= t->snapshot_bytes)
-		jd_token_snapshot_bytes -= t->snapshot_bytes;
-	else
-		jd_token_snapshot_bytes = 0;
+	if (t->job_refs) {
+		t->orphaned = true;
+		return;
+	}
+	token_unhash_locked(t);
+	free_token_snapshot_locked(t);
 	dealloc(t->payout_script);
-	dealloc(t->coinbase_tx_prefix);
-	dealloc(t->coinbase_tx_suffix);
-	free_tx_snapshot(t->tx_raws, t->tx_lens, t->wtxid_count);
-	dealloc(t->wtxid_list);
 	dealloc(t);
+}
+
+/* Caller holds jd_lock. Return the snapshot displaced by one more declare. */
+static struct sv2_jd_token *snapshot_to_retire_locked(int64_t client_id)
+{
+	struct sv2_jd_token *t, *oldest = NULL;
+	int count = 0;
+
+	DL_FOREACH2(client_tokens_locked(client_id), t, client_next) {
+		if (!t->snapshot_order || t->job_refs)
+			continue;
+		count++;
+		if (!oldest || t->snapshot_order < oldest->snapshot_order)
+			oldest = t;
+	}
+	return count >= SV2_JD_PUSH_TOKEN_CANDIDATES ? oldest : NULL;
+}
+
+/* Allocation reissues must not change reconstruction order. An identical
+ * redeclare, however, makes that retained snapshot the latest one again. */
+static void note_snapshot_locked(struct sv2_jd_token *tok)
+{
+	struct sv2_jd_token *t;
+
+	DL_FOREACH2(client_tokens_locked(tok->client_id), t, client_next)
+		t->latest_snapshot = false;
+	tok->snapshot_order = ++jd_snapshot_order;
+	tok->latest_snapshot = true;
 }
 
 static bool token_user_match(const struct sv2_jd_token *t, const char *user)
@@ -548,10 +746,10 @@ static bool token_user_match(const struct sv2_jd_token *t, const char *user)
 static struct sv2_jd_token *
 find_client_undeclared_token_locked(int64_t client_id, const char *user)
 {
-	struct sv2_jd_token *t, *tmp, *best = NULL;
+	struct sv2_jd_token *t, *best = NULL;
 
-	HASH_ITER(hh, jd_tokens, t, tmp) {
-		if (t->client_id != client_id || t->declared)
+	DL_FOREACH2(client_tokens_locked(client_id), t, client_next) {
+		if (t->declared)
 			continue;
 		if (!token_user_match(t, user))
 			continue;
@@ -565,11 +763,9 @@ find_client_undeclared_token_locked(int64_t client_id, const char *user)
 static struct sv2_jd_token *
 find_client_oldest_token_locked(int64_t client_id, const char *user)
 {
-	struct sv2_jd_token *t, *tmp, *oldest = NULL;
+	struct sv2_jd_token *t, *oldest = NULL;
 
-	HASH_ITER(hh, jd_tokens, t, tmp) {
-		if (t->client_id != client_id)
-			continue;
+	DL_FOREACH2(client_tokens_locked(client_id), t, client_next) {
 		if (!token_user_match(t, user))
 			continue;
 		if (!oldest || t->created < oldest->created)
@@ -578,17 +774,14 @@ find_client_oldest_token_locked(int64_t client_id, const char *user)
 	return oldest;
 }
 
-/*
- * Free oldest *undeclared* token globally. Never touches declared tokens
- * (in-flight custom jobs). Only used when the table is full and this client
- * has no token of its own to re-issue.
- */
-static bool free_oldest_undeclared_global_locked(void)
+/* Reclaim unused authorization metadata under pressure. Retained snapshots,
+ * mining/worker pins and the parent of an in-progress redeclare stay valid. */
+static bool free_oldest_unused_global_locked(const struct sv2_jd_token *protect)
 {
 	struct sv2_jd_token *t, *tmp, *oldest = NULL;
 
 	HASH_ITER(hh, jd_tokens, t, tmp) {
-		if (t->declared)
+		if (t == protect || t->job_refs || t->latest_snapshot || t->snapshot_order)
 			continue;
 		if (!oldest || t->created < oldest->created)
 			oldest = t;
@@ -596,6 +789,32 @@ static bool free_oldest_undeclared_global_locked(void)
 	if (!oldest)
 		return false;
 	free_token_locked(oldest);
+	return true;
+}
+
+/* Caller holds jd_lock. Whether client_id's address may have another token,
+ * reclaiming that address's own unused ones to make room. Like the table,
+ * retained snapshots, pins and protect stay. */
+static bool source_room_locked(int64_t client_id, const struct sv2_jd_token *protect)
+{
+	struct jd_source *src = client_source_locked(client_id, false);
+
+	/* Every client connecting has an address; one without isn't limited */
+	while (src && src->address[0] && src->tokens >= SV2_JD_MAX_SOURCE_TOKENS) {
+		struct sv2_jd_token *t, *tmp, *oldest = NULL;
+
+		HASH_ITER(hh, jd_tokens, t, tmp) {
+			if (t->source != src || t == protect || t->job_refs ||
+			    t->latest_snapshot || t->snapshot_order)
+				continue;
+			if (!oldest || t->created < oldest->created)
+				oldest = t;
+		}
+		if (!oldest)
+			return false;
+		/* Never the source's last token, so src stays */
+		free_token_locked(oldest);
+	}
 	return true;
 }
 
@@ -608,7 +827,7 @@ static void expire_old_tokens_locked(time_t now)
 		time_t ttl = t->declared ? SV2_JD_TOKEN_TTL_DECLARED_SECS
 					 : SV2_JD_TOKEN_TTL_UNDECLARED_SECS;
 
-		if (now - t->created > ttl) {
+		if (!t->job_refs && !t->latest_snapshot && now - t->created > ttl) {
 			expired++;
 			free_token_locked(t);
 		}
@@ -633,15 +852,27 @@ static void expire_old_tokens_locked(time_t now)
 	}
 }
 
+/* Caller holds jd_lock. Expiry looks through every token, so do it at most
+ * once a second, rather than on every allocation and declaration. */
+static void expire_tokens_due_locked(time_t now)
+{
+	static time_t last_expiry;
+
+	if (now == last_expiry)
+		return;
+	last_expiry = now;
+	expire_old_tokens_locked(now);
+}
+
 static struct sv2_jd_token *find_token_locked(const uint8_t *tok, uint8_t len)
 {
-	struct sv2_jd_token *t, *tmp;
+	struct sv2_jd_token *t;
 
-	HASH_ITER(hh, jd_tokens, t, tmp) {
-		if (t->token_len == len && !memcmp(t->token, tok, len))
-			return t;
-	}
-	return NULL;
+	/* Every token we issue is SV2_JD_TOKEN_BYTES and hashed on them */
+	if (len != SV2_JD_TOKEN_BYTES)
+		return NULL;
+	HASH_FIND(hh, jd_tokens, tok, SV2_JD_TOKEN_BYTES, t);
+	return t;
 }
 
 /* Caller holds jd_lock. */
@@ -691,17 +922,17 @@ static void cache_evict_oldest_locked(int n_evict)
 	}
 }
 
-static void cache_put_tx(const uint8_t *raw, uint32_t raw_len)
+/* Caller holds jd_lock. Takes ownership of raw, already hashed to wtxid and
+ * copied without jd_lock, returning false if it's not wanted. */
+static bool cache_put_tx_locked(uint8_t *raw, uint32_t raw_len, const uint8_t wtxid[32])
 {
 	struct sv2_tx_cache_ent *e;
-	uint8_t wtxid[32];
 
 	if (!raw || !raw_len)
-		return;
-	gen_hash((uchar *)raw, wtxid, (int)raw_len);
+		return false;
 	HASH_FIND(hh, tx_cache, wtxid, 32, e);
 	if (e)
-		return;
+		return false;
 	/*
 	 * Bound bytes as well as entries: a transaction runs to
 	 * SV2_MAX_TX_BYTES, so an entry cap alone leaves the cache byte
@@ -713,16 +944,16 @@ static void cache_put_tx(const uint8_t *raw, uint32_t raw_len)
 		cache_evict_oldest_locked(SV2_JD_CACHE_EVICT_BATCH);
 	if (tx_cache_count >= SV2_JD_MAX_CACHE_TXS ||
 	    tx_cache_bytes + raw_len > SV2_JD_MAX_CACHE_BYTES)
-		return;
+		return false;
 	e = ckzalloc(sizeof(*e));
 	memcpy(e->wtxid, wtxid, 32);
-	e->raw = ckalloc(raw_len);
-	memcpy(e->raw, raw, raw_len);
+	e->raw = raw;
 	e->raw_len = raw_len;
 	e->created = time(NULL);
 	HASH_ADD(hh, tx_cache, wtxid, 32, e);
 	tx_cache_count++;
 	tx_cache_bytes += raw_len;
+	return true;
 }
 
 static struct sv2_tx_cache_ent *cache_get(const uint8_t wtxid[32])
@@ -774,9 +1005,12 @@ static bool derive_coinbase_enonce_len(const uint8_t *prefix, uint16_t prefix_le
 		return false;
 	/* version */
 	p += 4;
-	/* Optional BIP141 marker (0x00) + flag (non-zero, typically 0x01). */
-	if (sv2_have_bytes(p, end, 2) && p[0] == 0x00 && p[1] != 0x00)
+	/* Optional BIP141 marker (0x00) + flag, which Bitcoin requires be 1 */
+	if (sv2_have_bytes(p, end, 2) && p[0] == 0x00 && p[1] != 0x00) {
+		if (p[1] != 0x01)
+			return false;
 		p += 2;
+	}
 	/* single coinbase input */
 	if (p >= end || *p != 0x01)
 		return false;
@@ -910,15 +1144,18 @@ static bool pending_rebuild_size_ok(const struct sv2_jd_pending *p,
 }
 
 /*
- * Accept only txs whose sha256d matches a wtxid on this pending. Also insert
- * those into the global cache for later declares. Caller holds jd_lock.
+ * Accept only txs whose sha256d, already in hashes, matches a wtxid on this
+ * pending, setting matched[] for those so the caller can cache them. p must be
+ * the caller's own, as this copies transactions and runs without jd_lock.
  */
 static bool pending_store_matching_txs(struct sv2_jd_pending *p,
-				       uint8_t **txs, uint32_t *lens, uint16_t ntx)
+				       uint8_t **txs, uint32_t *lens,
+				       const uint8_t *hashes, bool *matched,
+				       uint16_t ntx)
 {
 	struct wtxid_ord *ord, key, *hit;
 	uint16_t i, j;
-	uint8_t hash[32];
+	const uint8_t *hash;
 
 	if (!p)
 		return false;
@@ -936,13 +1173,13 @@ static bool pending_store_matching_txs(struct sv2_jd_pending *p,
 	for (i = 0; i < ntx; i++) {
 		if (!txs[i] || !lens[i])
 			continue;
-		gen_hash((uchar *)txs[i], hash, (int)lens[i]);
+		hash = hashes + (size_t)i * 32;
 		key.h = hash;
 		key.idx = 0;
 		hit = bsearch(&key, ord, p->wtxid_count, sizeof(*ord), wtxid_ord_cmp);
 		if (!hit)
 			continue;
-		cache_put_tx(txs[i], lens[i]);
+		matched[i] = true;
 		j = (uint16_t)(hit - ord);
 		while (j > 0 && !memcmp(ord[j - 1].h, hash, 32))
 			j--;
@@ -981,26 +1218,25 @@ static uint64_t pending_snapshot_bytes(const struct sv2_jd_pending *p)
 /* Caller holds jd_lock. */
 static uint64_t token_snapshot_client_bytes_locked(int64_t client_id)
 {
-	struct sv2_jd_token *t, *tmp;
+	struct sv2_jd_token *t;
 	uint64_t bytes = 0;
 
-	HASH_ITER(hh, jd_tokens, t, tmp) {
-		if (t->client_id == client_id)
-			bytes += t->snapshot_bytes;
-	}
+	DL_FOREACH2(client_tokens_locked(client_id), t, client_next)
+		bytes += t->snapshot_bytes;
 	return bytes;
 }
 
 /* Caller holds jd_lock. */
-static bool token_snapshot_may_add_locked(int64_t client_id, uint64_t bytes)
+static bool token_snapshot_may_add_locked(int64_t client_id, uint64_t bytes,
+					  uint64_t retiring_bytes)
 {
 	uint64_t client_bytes;
 
 	if (bytes > SV2_JD_MAX_TOKEN_SNAPSHOT_BYTES_GLOBAL ||
-	    jd_token_snapshot_bytes >
+	    jd_token_snapshot_bytes - retiring_bytes >
 		SV2_JD_MAX_TOKEN_SNAPSHOT_BYTES_GLOBAL - bytes)
 		return false;
-	client_bytes = token_snapshot_client_bytes_locked(client_id);
+	client_bytes = token_snapshot_client_bytes_locked(client_id) - retiring_bytes;
 	if (bytes > SV2_JD_MAX_TOKEN_SNAPSHOT_BYTES_CLIENT ||
 	    client_bytes > SV2_JD_MAX_TOKEN_SNAPSHOT_BYTES_CLIENT - bytes)
 		return false;
@@ -1180,12 +1416,76 @@ static uint8_t *error_declare(uint32_t request_id, const char *code, size_t *rep
 }
 
 /*
+ * What a declared job commits to, for checking custom jobs and solutions
+ * against it: the coinbase txid and merkle root with the extranonce zeroed,
+ * and the coinbase's merkle branch. Witness data stays in the saved block.
+ */
+struct sv2_jd_commit {
+	uint8_t enonce_len;
+	bool valid;
+	uint8_t coinbase_zero_txid[32], merkle_zero_root[32];
+	uint8_t coinbase_path[32][32], coinbase_path_len;
+};
+
+/* This strips and hashes every transaction, so it runs without jd_lock, on a
+ * pending that belongs to the caller. */
+static void pending_commit_custom(const struct sv2_jd_pending *pend, uint8_t enonce_len,
+				  struct sv2_jd_commit *cm)
+{
+	uint8_t *cb, (*txids)[32] = NULL;
+	size_t len = pend->coinbase_tx_prefix_len + enonce_len + pend->coinbase_tx_suffix_len;
+	unsigned int i, n;
+
+	memset(cm, 0, sizeof(*cm));
+	cm->enonce_len = enonce_len;
+	cb = ckzalloc(len ? len : 1);
+	memcpy(cb, pend->coinbase_tx_prefix, pend->coinbase_tx_prefix_len);
+	memcpy(cb + pend->coinbase_tx_prefix_len + enonce_len,
+	       pend->coinbase_tx_suffix, pend->coinbase_tx_suffix_len);
+	if (!sv2_bitcoin_txid(cb, len, cm->coinbase_zero_txid)) {
+		free(cb);
+		return;
+	}
+	free(cb);
+	txids = ckzalloc(((size_t)pend->wtxid_count + 1) * 32);
+	for (i = 0; i < pend->wtxid_count; i++) {
+		if (!sv2_bitcoin_txid(pend->tx_raws[i], pend->tx_lens[i], txids[i + 1]))
+			goto out;
+	}
+	/* Cache the coinbase branch once; PushSolution need only hash its coinbase. */
+	for (n = pend->wtxid_count + 1; n > 1; n = (n + 1) / 2) {
+		memcpy(cm->coinbase_path[cm->coinbase_path_len++], txids[1], 32);
+		for (i = 0; i < n; i += 2) {
+			uint8_t pair[64];
+
+			memcpy(pair, txids[i], 32);
+			memcpy(pair + 32, txids[i + 1 < n ? i + 1 : i], 32);
+			gen_hash(pair, txids[i / 2], sizeof(pair));
+		}
+	}
+	memcpy(cm->merkle_zero_root, txids[0], 32);
+	cm->valid = true;
+out:
+	free(txids);
+}
+
+static void token_set_commit(struct sv2_jd_token *tok, const struct sv2_jd_commit *cm)
+{
+	tok->have_custom_commitment = cm->valid;
+	memcpy(tok->coinbase_zero_txid, cm->coinbase_zero_txid, 32);
+	memcpy(tok->merkle_zero_root, cm->merkle_zero_root, 32);
+	memcpy(tok->coinbase_path, cm->coinbase_path, sizeof(tok->coinbase_path));
+	tok->coinbase_path_len = cm->coinbase_path_len;
+}
+
+/*
  * Steal pending rebuild material onto tok. tok must not already hold
  * coinbase/tx pointers (fresh or previously undeclared).
  */
 static void token_steal_declare_locked(struct sv2_jd_token *tok,
 				       struct sv2_jd_pending *pend,
-				       uint8_t enonce_used, uint64_t snapshot_bytes)
+				       uint8_t enonce_used, uint64_t snapshot_bytes,
+				       const struct sv2_jd_commit *cm)
 {
 	tok->declared = true;
 	/* The declared TTL starts when reconstruction material is installed. */
@@ -1200,6 +1500,7 @@ static void token_steal_declare_locked(struct sv2_jd_token *tok,
 	tok->wtxid_list = pend->wtxid_list;
 	tok->tx_raws = pend->tx_raws;
 	tok->tx_lens = pend->tx_lens;
+	token_set_commit(tok, cm);
 	tok->snapshot_bytes = snapshot_bytes;
 	jd_token_snapshot_bytes += snapshot_bytes;
 	pend->coinbase_tx_prefix = NULL;
@@ -1226,23 +1527,33 @@ static void token_fill_unique_locked(struct sv2_jd_token *tok)
  * redeclare reuses that immutable snapshot; a changed redeclare mints a new
  * token so the previous generation stays available for retained custom jobs.
  * Success returns the bound token via pend->token.
- * 0 ok, 1 bad token/material, 2 busy, 3 oversized reconstruction.
+ * 0 ok, 1 bad token/material, 2 busy, 3 oversized reconstruction, or
+ * TOKEN_NEEDS_COMMIT if new material needs cm, which is too slow to build under
+ * jd_lock: use token_accept_declare_relock().
  */
+#define TOKEN_NEEDS_COMMIT 4
 static int token_accept_declare_locked(struct sv2_jd_pending *pend,
-				       uint8_t enonce_used)
+				       uint8_t enonce_used,
+				       const struct sv2_jd_commit *cm)
 {
-	struct sv2_jd_token *parent, *tok;
+	struct sv2_jd_token *parent, *tok, *retire;
 	uint64_t snapshot_bytes;
 
-	expire_old_tokens_locked(time(NULL));
+	expire_tokens_due_locked(time(NULL));
 	parent = find_token_locked(pend->token, pend->token_len);
 	if (!parent || parent->client_id != pend->client_id)
+		return 1;
+	/* Checking a declare releases jd_lock, and its client may have gone
+	 * meanwhile. Its tokens went with it, but for those mining that are
+	 * kept till they stop, and any it got now would be kept for good
+	 * as its latest, charged to no address. */
+	if (parent->orphaned || !client_id_live_locked(pend->client_id))
 		return 1;
 	/* An identical redeclare on the token already owning this immutable
 	 * reconstruction snapshot needs no new generation. The parent's enonce
 	 * length is the value that actually passed checkBlock; a later skip-check
 	 * derivation need not reproduce it to reuse the same material. */
-	if (parent->declared && parent->version == pend->version &&
+	if (parent->snapshot_order && parent->version == pend->version &&
 	    parent->coinbase_tx_prefix_len == pend->coinbase_tx_prefix_len &&
 	    parent->coinbase_tx_suffix_len == pend->coinbase_tx_suffix_len &&
 	    parent->wtxid_count == pend->wtxid_count &&
@@ -1256,6 +1567,7 @@ static int token_accept_declare_locked(struct sv2_jd_pending *pend,
 	     !memcmp(parent->wtxid_list, pend->wtxid_list,
 		     (size_t)parent->wtxid_count * 32))) {
 		parent->created = time(NULL);
+		note_snapshot_locked(parent);
 		LOGDEBUG("SV2 JD identical redeclare reused token client %"PRId64,
 			 pend->client_id);
 		return 0;
@@ -1266,8 +1578,13 @@ static int token_accept_declare_locked(struct sv2_jd_pending *pend,
 		return 1;
 	if (!pending_rebuild_size_ok(pend, enonce_used))
 		return 3;
+	if (!cm || cm->enonce_len != enonce_used)
+		return TOKEN_NEEDS_COMMIT;
 	snapshot_bytes = pending_snapshot_bytes(pend);
-	if (!token_snapshot_may_add_locked(pend->client_id, snapshot_bytes)) {
+	retire = snapshot_to_retire_locked(pend->client_id);
+	/* Account for replacement without dropping history on a failed declare. */
+	if (!token_snapshot_may_add_locked(pend->client_id, snapshot_bytes,
+					  retire ? retire->snapshot_bytes : 0)) {
 		LOGNOTICE("SV2 JD declare snapshot budget full client %"PRId64
 			  " add=%"PRIu64" client=%"PRIu64" global=%"PRIu64,
 			  pend->client_id, snapshot_bytes,
@@ -1276,15 +1593,23 @@ static int token_accept_declare_locked(struct sv2_jd_pending *pend,
 		return 2;
 	}
 	if (!parent->declared) {
-		token_steal_declare_locked(parent, pend, enonce_used, snapshot_bytes);
+		token_steal_declare_locked(parent, pend, enonce_used, snapshot_bytes, cm);
+		note_snapshot_locked(parent);
+		if (retire)
+			free_token_snapshot_locked(retire);
 		return 0;
 	}
 
 	while (jd_token_count >= SV2_JD_MAX_TOKENS_GLOBAL &&
-	       free_oldest_undeclared_global_locked())
+	       free_oldest_unused_global_locked(parent))
 		;
 	if (jd_token_count >= SV2_JD_MAX_TOKENS_GLOBAL) {
 		LOGNOTICE("SV2 JD declare token table full client %"PRId64
+			  " — not replacing declared material", pend->client_id);
+		return 2;
+	}
+	if (!source_room_locked(parent->client_id, parent)) {
+		LOGNOTICE("SV2 JD declare tokens full for client %"PRId64"'s address"
 			  " — not replacing declared material", pend->client_id);
 		return 2;
 	}
@@ -1301,14 +1626,36 @@ static int token_accept_declare_locked(struct sv2_jd_pending *pend,
 		memcpy(tok->payout_script, parent->payout_script,
 		       parent->payout_script_len);
 	}
-	token_steal_declare_locked(tok, pend, enonce_used, snapshot_bytes);
-	HASH_ADD(hh, jd_tokens, token, SV2_JD_TOKEN_BYTES, tok);
-	jd_token_count++;
+	token_steal_declare_locked(tok, pend, enonce_used, snapshot_bytes, cm);
+	token_hash_locked(tok);
+	note_snapshot_locked(tok);
+	if (retire)
+		free_token_snapshot_locked(retire);
 	pend->token_len = tok->token_len;
 	memcpy(pend->token, tok->token, tok->token_len);
 	LOGINFO("SV2 JD declare minted new token client %"PRId64" (prior declared)",
 		pend->client_id);
 	return 0;
+}
+
+/*
+ * Caller holds jd_lock and owns pend. Like token_accept_declare_locked(), but
+ * if a commitment is needed, it's built after releasing jd_lock, which is then
+ * taken again. So the caller must not rely on anything it found under jd_lock
+ * before this.
+ */
+static int token_accept_declare_relock(struct sv2_jd_pending *pend, uint8_t enonce_used)
+{
+	struct sv2_jd_commit cm;
+	int rc;
+
+	rc = token_accept_declare_locked(pend, enonce_used, NULL);
+	if (rc != TOKEN_NEEDS_COMMIT)
+		return rc;
+	mutex_unlock(&jd_lock);
+	pending_commit_custom(pend, enonce_used, &cm);
+	mutex_lock(&jd_lock);
+	return token_accept_declare_locked(pend, enonce_used, &cm);
 }
 
 static const char *token_accept_error(int rc)
@@ -1386,12 +1733,20 @@ static void remove_pending_declare_locked(int64_t client_id, uint32_t request_id
  */
 static uint8_t *try_coalesce_declare(struct sv2_jd_pending *pend, size_t *replylen)
 {
-	uint8_t thash[32], thash2[32];
-	uint8_t enonce_used = SV2_JD_DEFAULT_ENONCE_LEN;
+	uint8_t thash[32], prev[32], prev2[32];
+	uint8_t enonce_used = SV2_JD_DEFAULT_ENONCE_LEN, checked;
+	struct sv2_jd_commit cm;
 	time_t now = time(NULL);
 	bool hit = false;
+	int rc;
 
-	template_hash(pend, thash);
+	jd_tip_prev(prev);
+	template_hash(pend, prev, thash);
+	/* The tip may have moved while hashing */
+	jd_tip_prev(prev2);
+	if (memcmp(prev, prev2, 32))
+		return NULL;
+
 	ensure_lock();
 	mutex_lock(&jd_lock);
 	if (!coalesce_lookup_locked(thash, &enonce_used, now)) {
@@ -1399,24 +1754,36 @@ static uint8_t *try_coalesce_declare(struct sv2_jd_pending *pend, size_t *replyl
 		return NULL;
 	}
 	mutex_unlock(&jd_lock);
-
-	/* Tip may have moved while unlocked — re-hash and re-lookup. */
-	template_hash(pend, thash2);
-	if (memcmp(thash, thash2, 32) != 0)
+	/* The cached length was checked against whoever declared it first,
+	 * so check it funds this declare's own payout */
+	checked = enonce_used;
+	if (!pending_funds_payout(pend, checked, NULL))
 		return NULL;
-
-	ensure_lock();
 	mutex_lock(&jd_lock);
-	if (coalesce_lookup_locked(thash2, &enonce_used, now)) {
-		int rc = token_accept_declare_locked(pend, enonce_used);
-
-		if (rc) {
-			mutex_unlock(&jd_lock);
-			return error_declare(pend->request_id, token_accept_error(rc),
-					     replylen);
-		}
-		hit = true;
+	/* Only still a hit with the length just checked */
+	if (!coalesce_lookup_locked(thash, &enonce_used, now) || enonce_used != checked) {
+		mutex_unlock(&jd_lock);
+		return NULL;
 	}
+	rc = token_accept_declare_locked(pend, enonce_used, NULL);
+	if (rc == TOKEN_NEEDS_COMMIT) {
+		mutex_unlock(&jd_lock);
+		pending_commit_custom(pend, enonce_used, &cm);
+		mutex_lock(&jd_lock);
+		/* Only still a hit if the tip hasn't changed, clearing the cache */
+		if (coalesce_lookup_locked(thash, &enonce_used, now) &&
+		    enonce_used == cm.enonce_len)
+			rc = token_accept_declare_locked(pend, enonce_used, &cm);
+		else {
+			mutex_unlock(&jd_lock);
+			return NULL;
+		}
+	}
+	if (rc) {
+		mutex_unlock(&jd_lock);
+		return error_declare(pend->request_id, token_accept_error(rc), replylen);
+	}
+	hit = true;
 	mutex_unlock(&jd_lock);
 
 	if (!hit)
@@ -1443,18 +1810,19 @@ static uint8_t *finalize_declare_check(struct sv2_jd_pending *pend, size_t *repl
 	uint8_t enonce_try[SV2_JD_ENONCE_MAX_TRIES];
 	unsigned enonce_ntry = 0;
 	uint8_t enonce_used = SV2_JD_DEFAULT_ENONCE_LEN;
-	uint8_t thash[32];
+	uint8_t thash[32], prev[32];
 	unsigned ti;
 	int valid = 0;
 	char reason[256] = "";
 #ifdef HAVE_CAPNP
 	char debug[512] = "";
 #endif
-	bool any_ipc = false;
+	bool any_ipc = false, unfunded = false;
 	time_t now = time(NULL);
 
 	/* Tip identity for this validation; only coalesce-note if still same after. */
-	template_hash(pend, thash);
+	jd_tip_prev(prev);
+	template_hash(pend, prev, thash);
 
 	/*
 	 * Extranonce length: prefer coinbase-derived (SRI JDC = full en1+en2),
@@ -1494,6 +1862,17 @@ static uint8_t *finalize_declare_check(struct sv2_jd_pending *pend, size_t *repl
 
 	for (ti = 0; ti < enonce_ntry; ti++) {
 		dealloc(block);
+		block = NULL;
+		/* The payout was only checked with the derived length, and a
+		 * different length moves where the outputs start, so the
+		 * coinbase checkBlock might accept could pay someone else */
+		if (!pending_funds_payout(pend, enonce_try[ti], NULL)) {
+			unfunded = true;
+			LOGNOTICE("SV2 JD declare client %"PRId64" req=%u coinbase does "
+				  "not fund payout with enonce=%u", pend->client_id,
+				  pend->request_id, enonce_try[ti]);
+			continue;
+		}
 		block = assemble_candidate_block(pend, enonce_try[ti], &blen);
 		if (!block)
 			continue;
@@ -1539,7 +1918,8 @@ static uint8_t *finalize_declare_check(struct sv2_jd_pending *pend, size_t *repl
 
 	if (!block) {
 		checkblock_end();
-		return error_declare(pend->request_id, "block-assemble-failed", replylen);
+		return error_declare(pend->request_id, unfunded ? "invalid-coinbase-tx" :
+				     "block-assemble-failed", replylen);
 	}
 	if (!valid) {
 		const char *code;
@@ -1564,25 +1944,27 @@ static uint8_t *finalize_declare_check(struct sv2_jd_pending *pend, size_t *repl
 	 * cache under the new tip (that would skip validation on the new tip).
 	 */
 	{
-		uint8_t thash_post[32];
+		uint8_t prev_post[32];
 		bool tip_stable;
-
-		template_hash(pend, thash_post);
-		tip_stable = (memcmp(thash, thash_post, 32) == 0);
+		int rc;
 
 		ensure_lock();
 		mutex_lock(&jd_lock);
-		int rc = token_accept_declare_locked(pend, enonce_used);
-
+		rc = token_accept_declare_relock(pend, enonce_used);
+		mutex_unlock(&jd_lock);
 		if (rc) {
-			mutex_unlock(&jd_lock);
 			checkblock_end();
 			return error_declare(pend->request_id, token_accept_error(rc),
 					     replylen);
 		}
-		if (tip_stable)
+		/* Not under jd_lock, as reading the tip takes stratifier locks */
+		jd_tip_prev(prev_post);
+		tip_stable = !memcmp(prev, prev_post, 32);
+		if (tip_stable) {
+			mutex_lock(&jd_lock);
 			coalesce_note_locked(thash, enonce_used, now);
-		mutex_unlock(&jd_lock);
+			mutex_unlock(&jd_lock);
+		}
 	}
 	checkblock_end();
 
@@ -1634,17 +2016,7 @@ static void jd_validate_q_init(void)
  * solutions arriving together stay serialised as they were when inline. */
 static void jd_submit_process(struct jd_submit_job *job)
 {
-	bool accepted;
-
-	if (!job)
-		return;
-	accepted = stratifier_sv2_submit_block_bin(job->block, job->blen, 0,
-						   job->who[0] ? job->who : NULL);
-	LOGWARNING("SV2 JD PushSolution client %"PRId64" block %zu bytes %s "
-		   "(push_total=%"PRIu64")", job->client_id, job->blen,
-		   accepted ? "ACCEPTED" : "rejected/error", JD_STAT_GET(push_solution));
-	dealloc(job->block);
-	dealloc(job);
+	process_push_solution(job);
 }
 
 static void jd_submit_q_init(void)
@@ -1661,16 +2033,19 @@ static uint8_t *session_accept_declare_skip_check(struct sv2_jd_pending *pend,
 						  size_t *replylen)
 {
 	uint8_t enonce_used = SV2_JD_DEFAULT_ENONCE_LEN;
+	int rc;
 
 	if (!derive_coinbase_enonce_len(pend->coinbase_tx_prefix,
 					pend->coinbase_tx_prefix_len,
 					&enonce_used))
 		enonce_used = SV2_JD_DEFAULT_ENONCE_LEN;
+	/* Exactly as the reconstructed coinbase will be */
+	if (!pending_funds_payout(pend, enonce_used, NULL))
+		return error_declare(pend->request_id, "invalid-coinbase-tx", replylen);
 
 	ensure_lock();
 	mutex_lock(&jd_lock);
-	int rc = token_accept_declare_locked(pend, enonce_used);
-
+	rc = token_accept_declare_relock(pend, enonce_used);
 	if (rc) {
 		mutex_unlock(&jd_lock);
 		return error_declare(pend->request_id, token_accept_error(rc),
@@ -1688,15 +2063,19 @@ static uint8_t *session_accept_declare_skip_check(struct sv2_jd_pending *pend,
 /*
  * Start validation for a declare that has all txs.
  *
- * Shared pool and solo:
+ * Solo:
  *   First successful checkBlock on this JD TCP session self-tests the client's
  *   JDC/template stack. Further declares on the same session skip checkBlock;
- *   every declare still enforces our local payout rule (shared: 100% spendable
- *   to pool script; solo: miner script funded, other outs OK). Amount/fees
- *   are not re-checked at the node.
- *   Invalid later templates risk hashrate only; submit fails closed.
- *   Reconnect → new session → one new full check. Tip change does not clear
- *   the session flag (coalesce cache is tip-scoped separately).
+ *   every declare still enforces our local payout rule (miner script funded,
+ *   other outs OK). Amount/fees are not re-checked at the node.
+ *   Invalid later templates only waste the miner's own hashrate; submit
+ *   fails closed. Reconnect → new session → one new full check. Tip change
+ *   does not clear the session flag (coalesce cache is tip-scoped separately).
+ *
+ * Shared pool:
+ *   Every template not already validated on this tip passes checkBlock, as
+ *   shares on it are credited whether or not it could ever make a valid
+ *   block, so the pool would pay for work that can't earn anything.
  *
  * Coalesce may complete synchronously. Otherwise checkBlock is queued and
  * *replylen stays 0 (reply later via connector_sv2_send_plain). On queue
@@ -1711,18 +2090,19 @@ static uint8_t *start_declare_validation(struct sv2_jd_pending *pend_src,
 	bool session_skip = false;
 
 	*replylen = 0;
-	coalesced = try_coalesce_declare(pend_src, replylen);
-	if (coalesced)
-		return coalesced;
-
+	/* Checked first, as it saves hashing the whole template to coalesce */
 	ensure_lock();
 	mutex_lock(&jd_lock);
 	HASH_FIND_I64(jd_clients, &pend_src->client_id, c);
-	if (c && c->checkblock_ok)
+	if (ckpool.btcsolo && c && c->checkblock_ok)
 		session_skip = true;
 	mutex_unlock(&jd_lock);
 	if (session_skip)
 		return session_accept_declare_skip_check(pend_src, replylen);
+
+	coalesced = try_coalesce_declare(pend_src, replylen);
+	if (coalesced)
+		return coalesced;
 
 	if (!checkblock_try_begin()) {
 		LOGNOTICE("SV2 JD checkBlock busy (inflight cap %d) client %"PRId64
@@ -1772,6 +2152,14 @@ static uint8_t *handle_setup(struct sv2_jd_client *c, const uint8_t *payload,
 	uint8_t pbuf[64];
 	size_t plen = 0;
 
+	/* SetupConnection MUST be the first message (spec §3.6.1), so ignore any
+	 * repeat. Once set, setup_ok and full_template never change, so queued
+	 * allocations can read them without racing this. */
+	if (c->setup_ok) {
+		LOGINFO("SV2 JD client %"PRId64" ignoring repeated SetupConnection",
+			c->client_id);
+		return NULL;
+	}
 	if (!sv2_decode_setup_connection(payload, len, &sc))
 		return NULL;
 	if (sc.protocol != SV2_PROTOCOL_JOB_DECLARATION) {
@@ -1783,15 +2171,25 @@ static uint8_t *handle_setup(struct sv2_jd_client *c, const uint8_t *payload,
 	}
 	if (sc.min_version > 2 || sc.max_version < 2) {
 		memset(&err, 0, sizeof(err));
+		snprintf(err.error_code, sizeof(err.error_code), "protocol-version-mismatch");
+		if (!sv2_encode_setup_connection_error(pbuf, sizeof(pbuf), &plen, &err))
+			return NULL;
+		return reply_frame(SV2_MSG_SETUP_CONNECTION_ERROR, pbuf, plen, replylen);
+	}
+	/* Spec §3.6.3: Error.flags lists only flags we do not support. */
+	if (sc.flags & ~SV2_JD_FLAG_DECLARE_TX_DATA) {
+		memset(&err, 0, sizeof(err));
+		err.flags = sc.flags & ~SV2_JD_FLAG_DECLARE_TX_DATA;
 		snprintf(err.error_code, sizeof(err.error_code), "unsupported-feature-flags");
 		if (!sv2_encode_setup_connection_error(pbuf, sizeof(pbuf), &plen, &err))
 			return NULL;
 		return reply_frame(SV2_MSG_SETUP_CONNECTION_ERROR, pbuf, plen, replylen);
 	}
+	/* DECLARE_TX_DATA is required, not unsupported: Coinbase-only mode is
+	 * not served, so refuse with flags = 0 (a non-flag condition). */
 	if (!(sc.flags & SV2_JD_FLAG_DECLARE_TX_DATA)) {
 		memset(&err, 0, sizeof(err));
-		err.flags = SV2_JD_FLAG_DECLARE_TX_DATA;
-		snprintf(err.error_code, sizeof(err.error_code), "unsupported-feature-flags");
+		snprintf(err.error_code, sizeof(err.error_code), "full-template-mode-required");
 		if (!sv2_encode_setup_connection_error(pbuf, sizeof(pbuf), &plen, &err))
 			return NULL;
 		return reply_frame(SV2_MSG_SETUP_CONNECTION_ERROR, pbuf, plen, replylen);
@@ -1836,17 +2234,26 @@ static bool extract_first_output_script(const uint8_t *outputs, uint16_t olen,
  *   value > 0 on payout_script → payout_value
  *   value > 0 elsewhere → other_value (diverted / fee / etc.)
  */
-static void account_spendable_out(const uint8_t *payout, uint8_t payout_len,
+/* Most satoshis any output, or all of them together, can hold */
+#define SV2_JD_MAX_MONEY (21000000ULL * 100000000ULL)
+
+/* False if value, or the total so far, is more than can exist, which would
+ * otherwise let other outputs wrap their total round to look like nothing. */
+static bool account_spendable_out(const uint8_t *payout, uint8_t payout_len,
 				  const uint8_t *out_script, uint64_t out_len,
 				  uint64_t value,
 				  uint64_t *payout_value, uint64_t *other_value)
 {
+	if (value > SV2_JD_MAX_MONEY)
+		return false;
 	if (value == 0)
-		return;
+		return true;
 	if (out_len == payout_len && !memcmp(out_script, payout, payout_len))
 		*payout_value += value;
 	else
 		*other_value += value;
+	return *payout_value <= SV2_JD_MAX_MONEY && *other_value <= SV2_JD_MAX_MONEY &&
+	       *payout_value + *other_value <= SV2_JD_MAX_MONEY;
 }
 
 /*
@@ -1946,10 +2353,13 @@ static bool outputs_blob_funds_payout(const uint8_t *blob, uint16_t blob_len,
 		p += 8;
 		if (!sv2_read_compact_size(&p, end, &slen) || !sv2_have_bytes(p, end, slen))
 			return false;
-		account_spendable_out(script, script_len, p, slen, value,
-				      &payout_value, &other_value);
+		if (!account_spendable_out(script, script_len, p, slen, value,
+					   &payout_value, &other_value))
+			return false;
 		p += slen;
 	}
+	if (p != end)
+		return false;
 	return payout_rule_ok(payout_value, other_value);
 }
 
@@ -1978,18 +2388,17 @@ static bool coinbase_tx_funds_payout(const uint8_t *tx, size_t len,
 		witness = true;
 		p += 2;
 	}
-	if (!sv2_read_compact_size(&p, end, &nin) || nin > 100000)
+	/* A coinbase has exactly one input */
+	if (!sv2_read_compact_size(&p, end, &nin) || nin != 1)
 		return false;
-	for (i = 0; i < nin; i++) {
-		if (!sv2_have_bytes(p, end, 36))
-			return false;
-		p += 36;
-		if (!sv2_read_compact_size(&p, end, &n) || n > UINT64_MAX - 4 ||
-		    !sv2_have_bytes(p, end, n + 4))
-			return false;
-		p += n + 4;
-	}
-	if (!sv2_read_compact_size(&p, end, &nout) || nout > 100000)
+	if (!sv2_have_bytes(p, end, 36))
+		return false;
+	p += 36;
+	if (!sv2_read_compact_size(&p, end, &n) || n > UINT64_MAX - 4 ||
+	    !sv2_have_bytes(p, end, n + 4))
+		return false;
+	p += n + 4;
+	if (!sv2_read_compact_size(&p, end, &nout) || nout < 1 || nout > 100000)
 		return false;
 	for (i = 0; i < nout; i++) {
 		if (!sv2_have_bytes(p, end, 8))
@@ -2001,14 +2410,57 @@ static bool coinbase_tx_funds_payout(const uint8_t *tx, size_t len,
 		p += 8;
 		if (!sv2_read_compact_size(&p, end, &n) || !sv2_have_bytes(p, end, n))
 			return false;
-		account_spendable_out(script, script_len, p, n, value,
-				      &payout_value, &other_value);
+		if (!account_spendable_out(script, script_len, p, n, value,
+					   &payout_value, &other_value))
+			return false;
 		p += n;
 	}
-	(void)witness;
+	/* The whole transaction must be accounted for, so bytes this parse
+	 * skips can't be read differently by another, such as with a
+	 * different extranonce length */
+	if (witness) {
+		uint64_t nitems;
+
+		/* The flag with no witness is invalid, as tx_walk() has it */
+		if (!sv2_read_compact_size(&p, end, &nitems) || !nitems || nitems > 100000)
+			return false;
+		for (i = 0; i < nitems; i++) {
+			if (!sv2_read_compact_size(&p, end, &n) || !sv2_have_bytes(p, end, n))
+				return false;
+			p += n;
+		}
+	}
+	if (!sv2_have_bytes(p, end, 4) || p + 4 != end)
+		return false;
 	if (parse_ok)
 		*parse_ok = true;
 	return payout_rule_ok(payout_value, other_value);
+}
+
+/*
+ * Does the coinbase this declare would have with an extranonce of enonce_len
+ * zero bytes fund its payout script? True if it has none to fund.
+ */
+static bool pending_funds_payout(const struct sv2_jd_pending *pend, uint8_t enonce_len,
+				 bool *parse_ok)
+{
+	size_t cb_len;
+	uint8_t *cb;
+	bool funded;
+
+	if (parse_ok)
+		*parse_ok = true;
+	if (!pend->payout_script_len)
+		return true;
+	cb_len = (size_t)pend->coinbase_tx_prefix_len + enonce_len + pend->coinbase_tx_suffix_len;
+	cb = ckzalloc(cb_len);
+	memcpy(cb, pend->coinbase_tx_prefix, pend->coinbase_tx_prefix_len);
+	memcpy(cb + pend->coinbase_tx_prefix_len + enonce_len, pend->coinbase_tx_suffix,
+	       pend->coinbase_tx_suffix_len);
+	funded = coinbase_tx_funds_payout(cb, cb_len, pend->payout_script,
+					  pend->payout_script_len, parse_ok);
+	dealloc(cb);
+	return funded;
 }
 
 /* Store Allocate first-output script on token (caller holds jd_lock). */
@@ -2034,6 +2486,24 @@ static void token_set_payout_from_outputs_locked(struct sv2_jd_token *tok,
 	tok->has_payout = true;
 }
 
+/* Serialise one zero value output paying script. Returns its length. */
+static uint16_t payout_output(uint8_t *out, size_t outsz, const uint8_t *script,
+			      size_t script_len)
+{
+	uint8_t *p = out;
+
+	/* count(1) + value(8)=0 + script_len(1) + script */
+	if (outsz < 1 + 8 + 1 + script_len)
+		return 0;
+	*p++ = 0x01; /* output count */
+	memset(p, 0, 8); /* 0 sats */
+	p += 8;
+	*p++ = (uint8_t)script_len;
+	memcpy(p, script, script_len);
+	p += script_len;
+	return (uint16_t)(p - out);
+}
+
 /*
  * Build coinbase_tx_outputs for AllocateMiningJobToken.Success:
  * CompactSize-prefixed array of consensus outputs. First output is the pool
@@ -2043,9 +2513,17 @@ static void token_set_payout_from_outputs_locked(struct sv2_jd_token *tok,
  * ever constrain the coinbase to. No identity, one bitcoind rejects, or no
  * bitcoind to ask means no constraint at all, leaving the payout to the JDC's
  * own config: falling back to btcaddress there would hand the miner a
- * constraint funding the pool, which in solo with no btcaddress configured is
- * the donation address (see server_alive()). Solo passes an unconstrained token
+ * constraint funding the pool operator's bchaddress rather than the solo
+ * miner. Solo passes an unconstrained token
  * by design. why, when non-NULL, takes the reason no constraint was built.
+ *
+ * A solo pool's fee is not taken from JD work. The JDC builds its own
+ * coinbase and decides every amount in it: spec 6.4.3 only lets the JDS add
+ * zero valued outputs and require sats in the first, so a percentage of a
+ * reward whose fees vary by template can't be asked for here. Nor can it be
+ * required when validating the declare, as nothing tells a JDC to fund a
+ * fee output, so every standard JDC would be refused. Blocks found on JD
+ * work pay the solo user in full, until the spec has a way to do otherwise.
  */
 static uint16_t build_allocate_outputs(uint8_t *out, size_t outsz,
 				       const char *user_identifier,
@@ -2053,7 +2531,6 @@ static uint16_t build_allocate_outputs(uint8_t *out, size_t outsz,
 {
 	char script[64], account[128];
 	int script_len = 0;
-	uint8_t *p = out;
 	const char *addr = NULL;
 	bool script_flag = false, segwit = false;
 
@@ -2087,7 +2564,8 @@ static uint16_t build_allocate_outputs(uint8_t *out, size_t outsz,
 		}
 		memcpy(account, user_identifier, n);
 		account[n] = '\0';
-		if (!generator_checkaddr(account, &scr, &seg)) {
+		if (!stratifier_user_address(account, &scr, &seg) &&
+		    !generator_checkaddr(account, &scr, &seg)) {
 			if (why) {
 				*why = generator_alive() ?
 					"identity is not an address bitcoind accepts" :
@@ -2111,21 +2589,21 @@ static uint16_t build_allocate_outputs(uint8_t *out, size_t outsz,
 		return 0; /* empty outputs — JDC may still declare */
 
 	script_len = address_to_txn(script, addr, script_flag, segwit);
-	if (script_len < 1 || script_len > 40) {
+	if (script_len < 1 || script_len > 42) {
 		if (why)
 			*why = "identity has no usable output script";
 		return 0;
 	}
-	/* 1 output: value(8)=0 + script_len(1) + script */
-	if (outsz < (size_t)(1 + 8 + 1 + script_len))
-		return 0;
-	*p++ = 0x01; /* output count */
-	memset(p, 0, 8); /* 0 sats */
-	p += 8;
-	*p++ = (uint8_t)script_len;
-	memcpy(p, script, (size_t)script_len);
-	p += script_len;
-	return (uint16_t)(p - out);
+	return payout_output(out, outsz, (uint8_t *)script, script_len);
+}
+
+/* Caller holds jd_lock. Is c still connected? */
+static bool client_live_locked(const struct sv2_jd_client *c)
+{
+	struct sv2_jd_client *live;
+
+	HASH_FIND_I64(jd_clients, &c->client_id, live);
+	return live == c;
 }
 
 static uint8_t *handle_allocate(struct sv2_jd_client *c, const uint8_t *payload,
@@ -2138,10 +2616,12 @@ static uint8_t *handle_allocate(struct sv2_jd_client *c, const uint8_t *payload,
 	uint8_t outputs[64];
 	uint16_t outputs_len = 0;
 	size_t plen = 0;
-	time_t now = time(NULL);
+	time_t now;
 	bool limited = false;
 	bool reused = false;
-	bool per_min_hit, global_full;
+	bool log_user;
+	bool per_min_hit, global_full, source_full;
+	struct jd_source *src;
 	const char *reuse_note = NULL;
 	const char *no_payout = NULL;
 
@@ -2152,8 +2632,12 @@ static uint8_t *handle_allocate(struct sv2_jd_client *c, const uint8_t *payload,
 
 	outputs_len = build_allocate_outputs(outputs, sizeof(outputs), req.user_identifier,
 					     &no_payout);
-	if (!c->user_logged) {
-		c->user_logged = true;
+	ensure_lock();
+	mutex_lock(&jd_lock);
+	log_user = !c->user_logged;
+	c->user_logged = true;
+	mutex_unlock(&jd_lock);
+	if (log_user) {
 		LOGNOTICE("SV2 JD client %"PRId64" user identity %s%s%s", c->client_id,
 			  req.user_identifier[0] ? req.user_identifier : "(none)",
 			  no_payout ? ", no payout constraint: " : "",
@@ -2166,11 +2650,18 @@ static uint8_t *handle_allocate(struct sv2_jd_client *c, const uint8_t *payload,
 	 *
 	 * Under pressure: re-issue this client's own token (prefer undeclared;
 	 * else oldest declared/undeclared). Never mint past the per-min cap
-	 * and never free another client's declared tokens.
+	 * and preserve retained snapshots and mining pins.
 	 */
 	ensure_lock();
 	mutex_lock(&jd_lock);
-	expire_old_tokens_locked(now);
+	/* Building the outputs may have blocked on bitcoind for long enough for
+	 * the client to have left. Nothing would free a token created now. */
+	if (!client_live_locked(c)) {
+		mutex_unlock(&jd_lock);
+		return NULL;
+	}
+	now = time(NULL);
+	expire_tokens_due_locked(now);
 
 	if (!c->alloc_window_start || now >= c->alloc_window_start + 60) {
 		c->alloc_window_start = now;
@@ -2178,9 +2669,11 @@ static uint8_t *handle_allocate(struct sv2_jd_client *c, const uint8_t *payload,
 	}
 	per_min_hit = (c->alloc_count >= SV2_JD_MAX_TOKENS_PER_MIN);
 	global_full = (jd_token_count >= SV2_JD_MAX_TOKENS_GLOBAL);
+	src = client_source_locked(c->client_id, false);
+	source_full = src && src->address[0] && src->tokens >= SV2_JD_MAX_SOURCE_TOKENS;
 
-	if (per_min_hit || global_full) {
-		struct sv2_jd_token *t, *tmp, *oldest_any = NULL;
+	if (per_min_hit || global_full || source_full) {
+		struct sv2_jd_token *t, *oldest_any = NULL;
 
 		limited = true;
 		/* 1) Newest undeclared for this client+user */
@@ -2202,9 +2695,7 @@ static uint8_t *handle_allocate(struct sv2_jd_client *c, const uint8_t *payload,
 		}
 		if (!reused) {
 			/* 3) Any own token (user_identifier changed mid-session) */
-			HASH_ITER(hh, jd_tokens, t, tmp) {
-				if (t->client_id != c->client_id)
-					continue;
+			DL_FOREACH2(client_tokens_locked(c->client_id), t, client_next) {
 				if (!oldest_any || t->created < oldest_any->created)
 					oldest_any = t;
 			}
@@ -2217,11 +2708,15 @@ static uint8_t *handle_allocate(struct sv2_jd_client *c, const uint8_t *payload,
 		if (reused) {
 			/* Refresh TTL so re-handout is not near expiry. */
 			tok->created = now;
-			/* Outputs always match the token's bound user. */
-			if (!token_user_match(tok, req.user_identifier))
-				outputs_len = build_allocate_outputs(outputs,
-						sizeof(outputs), tok->user_identifier,
-						NULL);
+			/* Outputs always match the token's bound user. They
+			 * come from the token as looking the user up can block
+			 * on bitcoind, which must never happen under jd_lock. */
+			if (!token_user_match(tok, req.user_identifier)) {
+				outputs_len = tok->has_payout ?
+					payout_output(outputs, sizeof(outputs),
+						      tok->payout_script,
+						      tok->payout_script_len) : 0;
+			}
 			memset(&ok, 0, sizeof(ok));
 			ok.request_id = req.request_id;
 			ok.mining_job_token_len = tok->token_len;
@@ -2233,8 +2728,7 @@ static uint8_t *handle_allocate(struct sv2_jd_client *c, const uint8_t *payload,
 
 	if (!reused) {
 		/*
-		 * Mint only under per-min budget. Never free another client's
-		 * declared tokens; only drop global undeclared when table full.
+		 * Mint only under per-min budget; reclaim only unused metadata.
 		 */
 		if (per_min_hit) {
 			/* No own token under per-min — cannot mint past cap. */
@@ -2245,27 +2739,33 @@ static uint8_t *handle_allocate(struct sv2_jd_client *c, const uint8_t *payload,
 			return NULL;
 		}
 		while (jd_token_count >= SV2_JD_MAX_TOKENS_GLOBAL &&
-		       free_oldest_undeclared_global_locked())
+		       free_oldest_unused_global_locked(NULL))
 			;
 		if (jd_token_count >= SV2_JD_MAX_TOKENS_GLOBAL) {
 			mutex_unlock(&jd_lock);
 			JD_STAT_INC(allocate_rate_limited);
 			LOGWARNING("SV2 JD AllocateMiningJobToken table full client %"PRId64
-				   " — no undeclared slot (not evicting declared)",
+				   " — no unused token slot",
 				   c->client_id);
+			return NULL;
+		}
+		if (!source_room_locked(c->client_id, NULL)) {
+			mutex_unlock(&jd_lock);
+			JD_STAT_INC(allocate_rate_limited);
+			LOGWARNING("SV2 JD AllocateMiningJobToken client %"PRId64" from %s "
+				   "— its address holds %d tokens", c->client_id, c->address,
+				   SV2_JD_MAX_SOURCE_TOKENS);
 			return NULL;
 		}
 		c->alloc_count++;
 		tok = ckzalloc(sizeof(*tok));
-		tok->token_len = SV2_JD_TOKEN_BYTES;
-		fill_random(tok->token, SV2_JD_TOKEN_BYTES);
+		token_fill_unique_locked(tok);
 		tok->client_id = c->client_id;
 		snprintf(tok->user_identifier, sizeof(tok->user_identifier), "%s",
 			 req.user_identifier);
 		tok->created = now;
 		token_set_payout_from_outputs_locked(tok, outputs, outputs_len);
-		HASH_ADD(hh, jd_tokens, token, SV2_JD_TOKEN_BYTES, tok);
-		jd_token_count++;
+		token_hash_locked(tok);
 
 		memset(&ok, 0, sizeof(ok));
 		ok.request_id = req.request_id;
@@ -2292,6 +2792,92 @@ static uint8_t *handle_allocate(struct sv2_jd_client *c, const uint8_t *payload,
 	return reply_frame(SV2_MSG_ALLOCATE_MINING_JOB_TOKEN_SUCCESS, pbuf, plen, replylen);
 }
 
+/* An allocation that has to wait for bitcoind to validate its address */
+struct jd_deferred_alloc {
+	struct sv2_jd_client *c; /* Holds a ref */
+	uint32_t len;
+	uint8_t payload[];
+};
+
+static void deferred_alloc_process(struct jd_deferred_alloc *d)
+{
+	struct sv2_jd_client *c = d->c;
+	uint8_t *reply = NULL;
+	size_t replylen = 0;
+	bool live;
+
+	mutex_lock(&jd_lock);
+	live = client_live_locked(c);
+	mutex_unlock(&jd_lock);
+	if (live)
+		reply = handle_allocate(c, d->payload, d->len, &replylen);
+	if (reply && replylen)
+		connector_sv2_send_plain(c->client_id, reply, replylen);
+	else
+		dealloc(reply);
+
+	mutex_lock(&jd_lock);
+	jd_deferred_allocs--;
+	c->deferred_allocs--;
+	client_unref_locked(c);
+	mutex_unlock(&jd_lock);
+	dealloc(d);
+}
+
+/* Separate from the mining protocol's queue so neither can fill the other's */
+static void jd_allocq_init(void)
+{
+	jd_allocq = create_ckmsgq("jdalloc", (const void *)deferred_alloc_process);
+}
+
+/*
+ * As with opening a mining channel, see defer_open() in sv2_strat.c, only
+ * allocate on the thread that received the request if it can't block on
+ * bitcoind. Returns false if it can't, so doesn't need to wait.
+ */
+static bool defer_allocate(struct sv2_jd_client *c, const uint8_t *payload, uint32_t len)
+{
+	struct sv2_allocate_mining_job_token req;
+	struct jd_deferred_alloc *d;
+	bool full;
+
+	/* Only solo mode pays whoever the client says it is */
+	if (!ckpool.btcsolo || !c->setup_ok || !c->full_template ||
+	    !sv2_decode_allocate_mining_job_token(payload, len, &req) ||
+	    stratifier_sv2_identity_resolved(req.user_identifier))
+		return false;
+
+	/* It has been decoded so anything past the largest message is junk */
+	if (len > SV2_JD_MAX_ALLOCATE_PAYLOAD)
+		len = SV2_JD_MAX_ALLOCATE_PAYLOAD;
+	pthread_once(&jd_allocq_once, jd_allocq_init);
+
+	mutex_lock(&jd_lock);
+	full = c->deferred_allocs >= SV2_JD_MAX_DEFERRED_CLIENT ||
+	       jd_deferred_allocs >= SV2_JD_MAX_DEFERRED_GLOBAL;
+	if (!full) {
+		c->deferred_allocs++;
+		jd_deferred_allocs++;
+		c->refs++;
+	}
+	mutex_unlock(&jd_lock);
+
+	if (unlikely(full)) {
+		/* There's no error response to send for this */
+		JD_STAT_INC(allocate_rate_limited);
+		LOGWARNING("SV2 JD AllocateMiningJobToken client %"PRId64
+			   " dropped, too many waiting on address checks", c->client_id);
+		return true;
+	}
+
+	d = ckalloc(sizeof(*d) + len);
+	d->c = c;
+	d->len = len;
+	memcpy(d->payload, payload, len);
+	ckmsgq_add(jd_allocq, d);
+	return true;
+}
+
 static uint8_t *handle_declare(struct sv2_jd_client *c, const uint8_t *payload,
 			       uint32_t len, size_t *replylen)
 {
@@ -2301,6 +2887,8 @@ static uint8_t *handle_declare(struct sv2_jd_client *c, const uint8_t *payload,
 	uint16_t missing[SV2_MAX_JD_TXNS];
 	uint16_t nmiss = 0;
 	uint32_t req_id = 0;
+	uint8_t payout_script[255];
+	uint8_t payout_script_len = 0;
 	size_t plen = 0;
 
 	memset(&decl, 0, sizeof(decl));
@@ -2374,12 +2962,13 @@ static uint8_t *handle_declare(struct sv2_jd_client *c, const uint8_t *payload,
 		uint8_t *cb = NULL;
 		size_t cb_len = 0;
 		bool funded = false;
-		uint8_t *script;
+		uint8_t *script = payout_script;
 		uint8_t script_len = tok->payout_script_len;
 
-		/* Copy payout script so we can unlock before parsing coinbase. */
-		script = ckalloc(script_len);
+		/* Copy payout script so we can unlock before parsing coinbase,
+		 * and check it again for any other extranonce length tried. */
 		memcpy(script, tok->payout_script, script_len);
+		payout_script_len = script_len;
 		mutex_unlock(&jd_lock);
 
 		if (!derive_coinbase_enonce_len(decl.coinbase_tx_prefix,
@@ -2401,7 +2990,6 @@ static uint8_t *handle_declare(struct sv2_jd_client *c, const uint8_t *payload,
 							  &parse_ok);
 			dealloc(cb);
 		}
-		dealloc(script);
 		if (!funded) {
 			if (derived && !parse_ok) {
 				/*
@@ -2465,6 +3053,8 @@ static uint8_t *handle_declare(struct sv2_jd_client *c, const uint8_t *payload,
 	pend_local.coinbase_tx_suffix_len = decl.coinbase_tx_suffix_len;
 	pend_local.wtxid_list = decl.wtxid_list;
 	pend_local.wtxid_count = decl.wtxid_count;
+	memcpy(pend_local.payout_script, payout_script, payout_script_len);
+	pend_local.payout_script_len = payout_script_len;
 	decl.coinbase_tx_prefix = NULL;
 	decl.coinbase_tx_suffix = NULL;
 	decl.wtxid_list = NULL;
@@ -2493,6 +3083,11 @@ static uint8_t *handle_declare(struct sv2_jd_client *c, const uint8_t *payload,
 	if (nmiss > 0) {
 		struct sv2_provide_missing_transactions pm;
 
+		if (unlikely(!client_live_locked(c))) {
+			mutex_unlock(&jd_lock);
+			free_jd_pending_fields(&pend_local);
+			return NULL;
+		}
 		if (!pending_may_add_locked(c->client_id)) {
 			mutex_unlock(&jd_lock);
 			free_jd_pending_fields(&pend_local);
@@ -2506,6 +3101,7 @@ static uint8_t *handle_declare(struct sv2_jd_client *c, const uint8_t *payload,
 		pend_local.missing = ckalloc(sizeof(uint16_t) * nmiss);
 		memcpy(pend_local.missing, missing, sizeof(uint16_t) * nmiss);
 		pend_local.missing_count = nmiss;
+		pend_local.missing_rounds = 1;
 		pend_local.awaiting_missing = true;
 
 		pending_declares = ckrealloc(pending_declares,
@@ -2556,9 +3152,11 @@ static uint8_t *handle_provide_missing_success(struct sv2_jd_client *c,
 {
 	struct sv2_provide_missing_transactions_success ok;
 	struct sv2_jd_pending pend_copy;
-	bool found = false;
-	uint16_t nstill;
+	bool found = false, stored;
+	uint16_t nstill, i;
 	uint16_t still[SV2_MAX_JD_TXNS];
+	uint8_t *hashes, **copies;
+	bool *matched;
 	int pi;
 
 	if (!c->setup_ok)
@@ -2584,17 +3182,50 @@ static uint8_t *handle_provide_missing_success(struct sv2_jd_client *c,
 			break;
 		}
 	}
+	mutex_unlock(&jd_lock);
 	if (!found) {
-		mutex_unlock(&jd_lock);
 		LOGINFO("SV2 JD ProvideMissing success with no pending declare client %"PRId64
 			" req=%u", c->client_id, ok.request_id);
 		sv2_provide_missing_tx_success_free(&ok);
 		return NULL;
 	}
-	if (!pending_store_matching_txs(&pend_copy, ok.transactions, ok.tx_lens,
-					ok.tx_count)) {
+
+	/* The pending is ours now, so up to 4 MiB of transactions can be hashed,
+	 * matched and copied for the cache without holding jd_lock */
+	hashes = ckzalloc((size_t)(ok.tx_count ? ok.tx_count : 1) * 32);
+	matched = ckzalloc((size_t)(ok.tx_count ? ok.tx_count : 1) * sizeof(*matched));
+	copies = ckzalloc((size_t)(ok.tx_count ? ok.tx_count : 1) * sizeof(*copies));
+	for (i = 0; i < ok.tx_count; i++) {
+		if (ok.transactions[i] && ok.tx_lens[i])
+			gen_hash((uchar *)ok.transactions[i], hashes + (size_t)i * 32,
+				 (int)ok.tx_lens[i]);
+	}
+	stored = pending_store_matching_txs(&pend_copy, ok.transactions, ok.tx_lens,
+					    hashes, matched, ok.tx_count);
+	if (stored) {
+		for (i = 0; i < ok.tx_count; i++) {
+			if (!matched[i])
+				continue;
+			copies[i] = ckalloc(ok.tx_lens[i]);
+			memcpy(copies[i], ok.transactions[i], ok.tx_lens[i]);
+		}
+		/* Cache them for later declares */
+		mutex_lock(&jd_lock);
+		for (i = 0; i < ok.tx_count; i++) {
+			if (copies[i] && cache_put_tx_locked(copies[i], ok.tx_lens[i],
+							     hashes + (size_t)i * 32))
+				copies[i] = NULL;
+		}
 		mutex_unlock(&jd_lock);
-		sv2_provide_missing_tx_success_free(&ok);
+		/* Those the cache didn't take */
+		for (i = 0; i < ok.tx_count; i++)
+			dealloc(copies[i]);
+	}
+	dealloc(copies);
+	dealloc(matched);
+	dealloc(hashes);
+	sv2_provide_missing_tx_success_free(&ok);
+	if (!stored) {
 		free_jd_pending_fields(&pend_copy);
 		LOGNOTICE("SV2 JD ProvideMissing transaction bytes exceed policy "
 			  "client %"PRId64" req=%u", c->client_id,
@@ -2602,8 +3233,6 @@ static uint8_t *handle_provide_missing_success(struct sv2_jd_client *c,
 		return error_declare(pend_copy.request_id, "invalid-template", replylen);
 	}
 	nstill = pending_collect_missing(&pend_copy, still, SV2_MAX_JD_TXNS);
-	mutex_unlock(&jd_lock);
-	sv2_provide_missing_tx_success_free(&ok);
 
 	if (nstill > 0) {
 		struct sv2_provide_missing_transactions pm;
@@ -2611,14 +3240,34 @@ static uint8_t *handle_provide_missing_success(struct sv2_jd_client *c,
 		uint8_t *ret;
 		size_t plen = 0;
 
+		/* Each round can hash megabytes of transactions, so a client
+		 * that doesn't provide what it's asked for can't go on */
+		if (nstill >= pend_copy.missing_count ||
+		    pend_copy.missing_rounds >= SV2_JD_MAX_MISSING_ROUNDS) {
+			LOGNOTICE("SV2 JD ProvideMissing round %u left %u of %u missing "
+				  "client %"PRId64" req=%u", pend_copy.missing_rounds,
+				  nstill, pend_copy.missing_count, c->client_id,
+				  pend_copy.request_id);
+			free_jd_pending_fields(&pend_copy);
+			return error_declare(pend_copy.request_id, "invalid-template",
+					     replylen);
+		}
 		dealloc(pend_copy.missing);
 		pend_copy.missing = ckalloc(sizeof(uint16_t) * nstill);
 		memcpy(pend_copy.missing, still, sizeof(uint16_t) * nstill);
 		pend_copy.missing_count = nstill;
+		pend_copy.missing_rounds++;
 		pend_copy.awaiting_missing = true;
 
 		ensure_lock();
 		mutex_lock(&jd_lock);
+		/* Dropping the client while this was being hashed couldn't find
+		 * it to free */
+		if (unlikely(!client_live_locked(c))) {
+			mutex_unlock(&jd_lock);
+			free_jd_pending_fields(&pend_copy);
+			return NULL;
+		}
 		/*
 		 * Re-queue after providing more txs. Cap is soft here:
 		 * this pending was already removed from the list, so
@@ -2894,141 +3543,153 @@ static bool header_meets_nbits(const uint8_t *header80, uint32_t nbits)
 	return sdiff + 1e-9 >= ndiff;
 }
 
+/* tok is immutable and pinned by the caller. No transaction snapshot copy. */
+static bool solution_header(const struct sv2_jd_token *tok,
+			    const struct sv2_push_solution *sol, uint8_t header[80])
+{
+	uint8_t *cb, pair[64];
+	size_t len;
+	uint32_t le;
+	unsigned int i;
+
+	if (!tok->have_custom_commitment || sol->extranonce_len != tok->enonce_len)
+		return false;
+	len = tok->coinbase_tx_prefix_len + tok->enonce_len + tok->coinbase_tx_suffix_len;
+	cb = ckalloc(len);
+	memcpy(cb, tok->coinbase_tx_prefix, tok->coinbase_tx_prefix_len);
+	memcpy(cb + tok->coinbase_tx_prefix_len, sol->extranonce, tok->enonce_len);
+	memcpy(cb + tok->coinbase_tx_prefix_len + tok->enonce_len,
+	       tok->coinbase_tx_suffix, tok->coinbase_tx_suffix_len);
+	if (!sv2_bitcoin_txid(cb, len, pair)) {
+		free(cb);
+		return false;
+	}
+	free(cb);
+	for (i = 0; i < tok->coinbase_path_len; i++) {
+		memcpy(pair + 32, tok->coinbase_path[i], 32);
+		gen_hash(pair, pair, 64);
+	}
+	le = htole32(sol->version ? sol->version : tok->version);
+	memcpy(header, &le, 4);
+	memcpy(header + 4, sol->prev_hash, 32);
+	memcpy(header + 36, pair, 32);
+	le = htole32(sol->ntime);
+	memcpy(header + 68, &le, 4);
+	le = htole32(sol->nbits);
+	memcpy(header + 72, &le, 4);
+	le = htole32(sol->nonce);
+	memcpy(header + 76, &le, 4);
+	return true;
+}
+
+/* Caller holds jd_lock. Bound both queued requests and repeated cheap failures. */
+static bool reserve_push_locked(struct sv2_jd_client *c, time_t now)
+{
+	if (c->push_pending || jd_push_inflight >= SV2_JD_PUSH_MAX_INFLIGHT)
+		return false;
+	if (c->push_window != now) {
+		c->push_window = now;
+		c->push_count = 0;
+	}
+	if (c->push_count >= SV2_JD_PUSH_RATE)
+		return false;
+	c->push_count++;
+	c->push_pending = true;
+	c->refs++;
+	jd_push_inflight++;
+	return true;
+}
+
+static void release_push(struct sv2_jd_client *c)
+{
+	mutex_lock(&jd_lock);
+	c->push_pending = false;
+	jd_push_inflight--;
+	client_unref_locked(c);
+	mutex_unlock(&jd_lock);
+}
+
+static void process_push_solution(struct jd_submit_job *job)
+{
+	struct sv2_jd_client *c = job->client;
+	struct sv2_push_solution *sol = &job->sol;
+	struct sv2_jd_token **cands, *tok;
+	uint32_t version, ntime, nbits;
+	uint8_t prev[32], header[80];
+	unsigned int n = 0, i;
+
+	/* Never trust a client's easy target when the pool has no template. */
+	if (!stratifier_sv2_tip_for_jd(&version, &ntime, &nbits, prev))
+		goto out;
+	mutex_lock(&jd_lock);
+	cands = ckalloc(sizeof(*cands) * (jd_token_count + 1));
+	DL_FOREACH2(client_tokens_locked(c->client_id), tok, client_next) {
+		if (tok->have_custom_commitment && tok->coinbase_tx_prefix) {
+			tok->job_refs++;
+			cands[n++] = tok;
+		}
+	}
+	mutex_unlock(&jd_lock);
+	for (i = 0; i < n; i++) {
+		struct rebuild_snap snap;
+		uint8_t *block;
+		size_t blen;
+		bool have, accepted;
+
+		tok = cands[i];
+		if (!solution_header(tok, sol, header) || !header_meets_nbits(header, nbits))
+			continue;
+		mutex_lock(&jd_lock);
+		have = snapshot_token_for_rebuild_locked(tok, &snap);
+		mutex_unlock(&jd_lock);
+		if (!have)
+			continue;
+		block = assemble_solved_from_snap(&snap, sol->extranonce, sol->extranonce_len,
+						 sol->version, sol->ntime, sol->nonce, sol->nbits,
+						 sol->prev_hash, &blen);
+		free_rebuild_snap(&snap);
+		if (!block)
+			continue;
+		accepted = stratifier_sv2_submit_block_bin(block, blen, 0,
+							 tok->user_identifier);
+		LOGWARNING("SV2 JD PushSolution client %"PRId64" block %zu bytes %s",
+			   c->client_id, blen, accepted ? "ACCEPTED" : "rejected/error");
+		free(block);
+		break;
+	}
+	for (i = 0; i < n; i++)
+		sv2_jd_unpin_token(cands[i]->token, cands[i]->token_len);
+	free(cands);
+out:
+	release_push(c);
+	free(job);
+}
+
 static uint8_t *handle_push_solution(struct sv2_jd_client *c, const uint8_t *payload,
 				     uint32_t len, size_t *replylen)
 {
 	struct sv2_push_solution sol;
-	struct sv2_jd_token *tok, *tmp;
-	struct sv2_jd_token *cands[SV2_JD_PUSH_TOKEN_CANDIDATES];
-	int ncands = 0, i, j;
-	uint8_t *block = NULL;
-	size_t blen = 0;
-	bool solved = false;
-	char who[SV2_MAX_STR_LEN + 1];
+	struct jd_submit_job *job;
+	bool reserved;
 
 	*replylen = 0;
-	who[0] = '\0';
-	if (!c->setup_ok)
+	if (!c->setup_ok || !sv2_decode_push_solution(payload, len, &sol))
 		return NULL;
-	if (!sv2_decode_push_solution(payload, len, &sol))
-		return NULL;
-	/* Count on arrival, before hand-off, so the submit worker's log of the
-	 * running total cannot race ahead of the message it belongs to. */
 	JD_STAT_INC(push_solution);
-
-	/*
-	 * PushSolution carries no token. Snapshot several recent declared
-	 * tokens and pick the rebuild whose header meets nbits (correct
-	 * merkle/PoW). Wrong-template rebuilds fail the PoW check.
-	 */
-	ensure_lock();
 	mutex_lock(&jd_lock);
-	HASH_ITER(hh, jd_tokens, tok, tmp) {
-		if (tok->client_id != c->client_id || !tok->declared ||
-		    !tok->coinbase_tx_prefix)
-			continue;
-		/* Insert sorted by created descending (most recent first). */
-		if (ncands < SV2_JD_PUSH_TOKEN_CANDIDATES) {
-			cands[ncands++] = tok;
-		} else if (tok->created > cands[ncands - 1]->created) {
-			cands[ncands - 1] = tok;
-		} else
-			continue;
-		for (i = ncands - 1; i > 0; i--) {
-			if (cands[i]->created <= cands[i - 1]->created)
-				break;
-			tok = cands[i];
-			cands[i] = cands[i - 1];
-			cands[i - 1] = tok;
-		}
+	reserved = reserve_push_locked(c, time(NULL));
+	mutex_unlock(&jd_lock);
+	if (!reserved)
+		return NULL;
+	pthread_once(&jd_submit_once, jd_submit_q_init);
+	if (!jd_submit_q) {
+		release_push(c);
+		return NULL;
 	}
-	/* Copy snaps under lock so tokens cannot vanish mid-rebuild. */
-	{
-		struct rebuild_snap snaps[SV2_JD_PUSH_TOKEN_CANDIDATES];
-		int nsnaps = 0;
-		char whos[SV2_JD_PUSH_TOKEN_CANDIDATES][SV2_MAX_STR_LEN + 1];
-
-		uint32_t pow_nbits = sol.nbits;
-		uint32_t t_ver, t_ntime, t_nbits;
-		uint8_t t_prev[32];
-
-		/*
-		 * Gate the proof of work on our own tip's nbits, not the value
-		 * the client sent: sol.nbits is attacker chosen, and an easy one
-		 * makes any non-solution pass this check and be submitted to
-		 * bitcoind for free. nbits only moves on a retarget boundary so
-		 * ours is stable across ordinary tip changes. Fall back to the
-		 * client's value only if we somehow have no tip to compare with.
-		 */
-		if (stratifier_sv2_tip_for_jd(&t_ver, &t_ntime, &t_nbits, t_prev)) {
-			if (unlikely(t_nbits != sol.nbits)) {
-				LOGNOTICE("SV2 JD PushSolution client %"PRId64" nbits %08x "
-					  "differs from pool tip %08x, testing against tip",
-					  c->client_id, sol.nbits, t_nbits);
-			}
-			pow_nbits = t_nbits;
-		}
-
-		memset(snaps, 0, sizeof(snaps));
-		for (i = 0; i < ncands; i++) {
-			if (!snapshot_token_for_rebuild_locked(cands[i], &snaps[nsnaps]))
-				continue;
-			whos[nsnaps][0] = '\0';
-			if (cands[i]->user_identifier[0])
-				snprintf(whos[nsnaps], sizeof(whos[nsnaps]), "%s",
-					 cands[i]->user_identifier);
-			nsnaps++;
-		}
-		mutex_unlock(&jd_lock);
-
-		for (i = 0; i < nsnaps; i++) {
-			dealloc(block);
-			block = assemble_solved_from_snap(&snaps[i], sol.extranonce,
-							  sol.extranonce_len, sol.version,
-							  sol.ntime, sol.nonce, sol.nbits,
-							  sol.prev_hash, &blen);
-			if (!block || !header_meets_nbits(block, pow_nbits))
-				continue;
-			if (whos[i][0])
-				snprintf(who, sizeof(who), "%s", whos[i]);
-			/*
-			 * Hand off rather than submit here: this runs on the
-			 * connector's single receive thread and submitblock is
-			 * synchronous. Only a block that already met nbits above
-			 * can reach this, so the queue cannot be flooded.
-			 */
-			pthread_once(&jd_submit_once, jd_submit_q_init);
-			if (likely(jd_submit_q)) {
-				struct jd_submit_job *job = ckzalloc(sizeof(*job));
-
-				job->block = block;
-				job->blen = blen;
-				job->client_id = c->client_id;
-				snprintf(job->who, sizeof(job->who), "%s", who);
-				block = NULL;	/* owned by the submit worker */
-				ckmsgq_add(jd_submit_q, job);
-			} else {
-				/* Never lose a solved block to a missing queue. */
-				LOGWARNING("SV2 JD no submit queue, submitting inline");
-				stratifier_sv2_submit_block_bin(block, blen, 0,
-								who[0] ? who : NULL);
-			}
-			solved = true;
-			break;
-		}
-		for (j = 0; j < nsnaps; j++)
-			free_rebuild_snap(&snaps[j]);
-	}
-
-	if (!solved) {
-		LOGWARNING("SV2 JD PushSolution: no matching declared template client %"PRId64,
-			   c->client_id);
-	} else {
-		/* Outcome is logged by the submit worker once bitcoind replies. */
-		LOGNOTICE("SV2 JD PushSolution client %"PRId64" block %zu bytes queued "
-			  "for submit", c->client_id, blen);
-	}
-	dealloc(block);
+	job = ckalloc(sizeof(*job));
+	job->client = c;
+	job->sol = sol;
+	ckmsgq_add(jd_submit_q, job);
 	return NULL; /* no response message in protocol */
 }
 
@@ -3105,6 +3766,58 @@ char *sv2_jd_stats_json(void)
 		 st.tokens, st.tx_cache, st.tx_cache_bytes, st.token_snapshot_bytes,
 		 st.pending_declares);
 	return s;
+}
+
+bool sv2_jd_pin_token(const uint8_t *token, uint8_t len)
+{
+	struct sv2_jd_token *tok;
+	bool ok = false;
+
+	ensure_lock();
+	mutex_lock(&jd_lock);
+	tok = find_token_locked(token, len);
+	if (tok && tok->declared && tok->snapshot_order && tok->coinbase_tx_prefix &&
+	    tok->job_refs < UINT_MAX) {
+		tok->job_refs++;
+		ok = true;
+	}
+	mutex_unlock(&jd_lock);
+	return ok;
+}
+
+void sv2_jd_unpin_token(const uint8_t *token, uint8_t len)
+{
+	struct sv2_jd_token *tok, *t;
+	int64_t client_id;
+	unsigned int unused = 0;
+
+	ensure_lock();
+	mutex_lock(&jd_lock);
+	tok = find_token_locked(token, len);
+	if (!tok || !tok->job_refs)
+		goto out;
+	client_id = tok->client_id;
+	if (--tok->job_refs)
+		goto out;
+	if (tok->orphaned) {
+		free_token_locked(tok);
+		goto out;
+	}
+	/* Pinning may temporarily extend history, within the byte budgets.
+	 * Once released, retain only the usual recent unused snapshots. */
+	DL_FOREACH2(client_tokens_locked(client_id), t, client_next) {
+		if (t->snapshot_order && !t->job_refs)
+			unused++;
+	}
+	while (unused > SV2_JD_PUSH_TOKEN_CANDIDATES) {
+		t = snapshot_to_retire_locked(client_id);
+		if (!t)
+			break;
+		free_token_snapshot_locked(t);
+		unused--;
+	}
+out:
+	mutex_unlock(&jd_lock);
 }
 
 bool sv2_jd_token_is_declared(const uint8_t *token, uint8_t token_len)
@@ -3228,7 +3941,8 @@ uint8_t *sv2_jd_handle_frame(int64_t client_id, const uint8_t *frame,
 		ret = handle_setup(c, payload, plen, replylen);
 		break;
 	case SV2_MSG_ALLOCATE_MINING_JOB_TOKEN:
-		ret = handle_allocate(c, payload, plen, replylen);
+		if (!defer_allocate(c, payload, plen))
+			ret = handle_allocate(c, payload, plen, replylen);
 		break;
 	case SV2_MSG_DECLARE_MINING_JOB:
 		ret = handle_declare(c, payload, plen, replylen);
@@ -3245,6 +3959,41 @@ uint8_t *sv2_jd_handle_frame(int64_t client_id, const uint8_t *frame,
 	}
 	client_put(c);
 	return ret;
+}
+
+/* The header's time and tip are checked by the mining server. Match the
+ * remaining job material to the immutable declaration, allowing BIP323 bits. */
+bool sv2_jd_custom_matches(const struct sv2_set_custom_mining_job *req, uint8_t hole)
+{
+	uint32_t rolling = ckpool.version_mask ? SV2_BIP323_VERSION_MASK : 0;
+	struct sv2_jd_token *tok;
+	uint8_t zeros[32] = {0}, cbhash[32], root[32], *cb;
+	size_t cap = (size_t)req->coinbase_tx_outputs_len + 151, len;
+	bool ok = false;
+
+	if (!hole || hole > sizeof(zeros))
+		return false;
+	cb = ckalloc(cap);
+	len = sv2_cb_assemble(cb, cap, req->coinbase_tx_version,
+			      req->coinbase_tx_input_nSequence, req->coinbase_tx_locktime,
+			      req->coinbase_prefix, req->coinbase_prefix_len,
+			      zeros, hole, NULL, 0, req->coinbase_tx_outputs,
+			      req->coinbase_tx_outputs_len);
+	if (!len || !sv2_bitcoin_txid(cb, len, cbhash))
+		goto out;
+	sv2_merkle_root_from_path(zeros, req->merkle_path, req->merkle_count, root);
+	ensure_lock();
+	mutex_lock(&jd_lock);
+	tok = find_token_locked(req->mining_job_token, req->mining_job_token_len);
+	if (tok && tok->declared && tok->have_custom_commitment && tok->enonce_len == hole &&
+	    !((req->version ^ tok->version) & ~rolling) &&
+	    !memcmp(cbhash, tok->coinbase_zero_txid, 32) &&
+	    !memcmp(root, tok->merkle_zero_root, 32))
+		ok = true;
+	mutex_unlock(&jd_lock);
+out:
+	free(cb);
+	return ok;
 }
 
 #endif /* HAVE_SV2 */

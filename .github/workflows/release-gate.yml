@@ -9,6 +9,13 @@
 # that generates its own blocks, so this job downloads a BCHN binary and runs
 # the whole money path -- coinbase splits, fee outputs, address classification,
 # typo rejection -- against a throwaway node inside the runner.
+#
+# On cashstratum/dev the job runs on the self-hosted runner labelled
+# `bch-regtest`: the same single runner as the PR money gate, so the two never
+# overlap on the e2e's fixed ports. That runner has no sudo, every package
+# preinstalled and each BCHN version under /opt/bchn-<version>, so the apt and
+# download steps run on GitHub-hosted runners only. Every other repository,
+# the public one included, runs on GitHub-hosted `ubuntu-latest` as before.
 
 name: Release gate
 
@@ -21,7 +28,7 @@ on:
       bchn_version:
         description: 'Bitcoin Cash Node version to test against'
         required: false
-        default: '29.1.0'
+        default: '29.2.0'
 
 permissions:
   contents: read
@@ -31,19 +38,25 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  BCHN_VERSION: ${{ github.event.inputs.bchn_version || '29.1.0' }}
+  BCHN_VERSION: ${{ github.event.inputs.bchn_version || '29.2.0' }}
 
 jobs:
   gate:
     name: Build, unit tests, regtest money gate
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.repository == 'cashstratum/dev' && fromJSON('["self-hosted","bch-regtest"]') || 'ubuntu-latest' }}
     timeout-minutes: 60
 
     steps:
+      # persist-credentials: false keeps the job's GITHUB_TOKEN out of
+      # .git/config, which on a self-hosted runner outlives the job. Nothing
+      # here pushes.
       - name: Check out the tagged commit
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install build and runtime dependencies
+        if: runner.environment == 'github-hosted'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -94,6 +107,7 @@ jobs:
         working-directory: api
 
       - name: Cache Bitcoin Cash Node
+        if: runner.environment == 'github-hosted'
         id: cache-bchn
         uses: actions/cache@v4
         with:
@@ -101,7 +115,7 @@ jobs:
           key: bchn-${{ env.BCHN_VERSION }}-x86_64-linux-gnu
 
       - name: Download Bitcoin Cash Node
-        if: steps.cache-bchn.outputs.cache-hit != 'true'
+        if: runner.environment == 'github-hosted' && steps.cache-bchn.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           mkdir -p ~/bchn
@@ -112,11 +126,24 @@ jobs:
           rm -f /tmp/bchn.tar.gz
 
       - name: Put bitcoind/bitcoin-cli on PATH and verify
+        if: runner.environment == 'github-hosted'
         run: |
           set -euo pipefail
           echo "$HOME/bchn/bin" >> "$GITHUB_PATH"
           "$HOME/bchn/bin/bitcoind" --version | head -1
           "$HOME/bchn/bin/bitcoin-cli" --version | head -1
+
+      # /opt/bchn-<version>, not ~/bchn: the runner user needs a world-readable
+      # install, and BCHN_VERSION picks the binary.
+      - name: Put the installed bitcoind/bitcoin-cli on PATH and verify
+        if: runner.environment == 'self-hosted'
+        run: |
+          set -euo pipefail
+          bin="/opt/bchn-${BCHN_VERSION}/bin"
+          [ -x "$bin/bitcoind" ] || { echo "::error::$bin/bitcoind not found on the runner"; exit 1; }
+          echo "$bin" >> "$GITHUB_PATH"
+          "$bin/bitcoind" --version | head -1
+          "$bin/bitcoin-cli" --version | head -1
 
       - name: Verify the bundled CPU miner can run here
         run: |
@@ -152,6 +179,7 @@ jobs:
       - name: Collect logs on failure
         if: failure()
         run: |
+          rm -rf /tmp/gate-logs
           mkdir -p /tmp/gate-logs
           # On failure the e2e script deliberately preserves its workdir at
           # ${TMPDIR:-/tmp}/cashstratum-e2e.XXXXXX (it only rm -rf's on success).

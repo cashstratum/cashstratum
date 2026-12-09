@@ -7,7 +7,151 @@ says so rather than implying one.
 
 ---
 
-## Unreleased
+## 1.10.0 — 2026-12-09
+
+**The stratum server changed:** rebuild and restart the pool for this to take effect. The API and
+the daemon can be upgraded in either order.
+
+This is the first release that ships and documents the Stratum V2 Mining server: an opt-in `--enable-sv2` build
+(installers: `--sv2`) serves SV2 miners and translators next to V1, with Noise encryption, V1's
+per-miner difficulty floors and an optional fixed difficulty. See [docs/sv2.md](docs/sv2.md). The
+default build is still V1-only.
+
+**Upgrading.** Nothing in an existing conf needs to change, and a V1-only pool behaves as before
+apart from the fixes below. P2SH32 CashAddr addresses are now accepted as payout addresses; a bare
+P2SH32 username on a V1 solo pool used to mine to the pool's own address. A client of the API's
+`/coinbase` that matched outputs on legacy `1…`/`3…` addresses must match the CashAddr form instead.
+
+- **Proofs: 143 verified blocks.** Blocks 978452 and 978761 (released v1.8.0 build) and 978915 and
+  979777 (released v1.9.0 build) are added to `docs/proofs/recent-blocks.json` with redacted solve
+  excerpts, and the README proof figures follow.
+- **P2SH32 payout addresses.** A P2SH32 CashAddr (a 32-byte script hash, 61 characters without
+  the prefix) is now a payout address everywhere a P2PKH or P2SH one is: as a V1 or SV2 solo
+  username, with or without the prefix and in either case, and as `bchaddress` or `pooladdress`.
+  The coinbase pays it the 35-byte script `OP_HASH256 <32-byte hash> OP_EQUAL`. Before, a bare
+  P2SH32 username on V1 was not recognised as an address and mined to the pool's own
+  `bchaddress`; SV2 refused it and the daemon refused it in the configuration. The decoder now
+  accepts exactly P2PKH and P2SH with a 20-byte hash and P2SH with a 32-byte hash, and requires
+  the version byte's size bits to match the hash. Every other kind is refused, including a
+  32-byte P2PKH, which nothing can spend. A bare 61-character address that fails its checksum
+  is rejected as a typo, like a 42-character one. The API's `/coinbase` names P2SH32 outputs, and
+  keys P2SH32 addresses case-insensitively.
+  Covered by the spec's CashAddr test vectors in the C and Go unit tests and by exact script bytes
+  in the classifier tests. On regtest, V1 mines a block to a bare P2SH32 username, and mines with
+  a P2SH32 `bchaddress` and `pooladdress` in solo mode (a non-address username) and pool mode,
+  checking both 35-byte scripts in the raw coinbase. SV2 opens channels for bare and prefixed
+  P2SH32 identities, and in the full profile mines a block that pays the bare identity's 35-byte
+  script; the hosted CI profile skips that block. The Job Declaration server's
+  AllocateMiningJobToken outputs are covered only by a unit test, which checks the exact 35-byte
+  script for a P2SH32 solo identity and for a P2SH32 `bchaddress`; no regtest scenario runs JD.
+- **API: `/coinbase` names every output by its CashAddr.** P2PKH and P2SH outputs were named by
+  a mainnet legacy Base58 address, whatever the pool's network, so a regtest or testnet pool
+  reported addresses for the wrong chain. They are now a prefixed, lowercase CashAddr on the
+  pool's network (`CASHSTRATUM_CASHADDR_PREFIX`), like P2SH32 outputs. A mainnet pool reports
+  `bitcoincash:q…` where it used to report `1…`, so a client that matched on the legacy form
+  must convert. Covered by Go tests with the CashAddr spec's legacy translation pairs on mainnet
+  and regtest.
+- **Stratum V2: installer opt-in.** `install-cashstratum.sh` and
+  `scripts/install-cashstratum-solo.sh` take `--sv2` to build with `--enable-sv2`, and refuse to
+  install unless the configure summary reports SV2 enabled. The choice is stored as `.sv2-build`
+  in the installation directory, so an upgrade without a flag keeps it; `--disable-sv2` builds
+  without SV2 and clears it. The default build is still V1-only, and the installers add no `sv2url`.
+- **Stratum V2: installers keep the Noise keys across reboots.** On an `--sv2` install the
+  installers set `sv2_authority_key` and `sv2_static_key` to a `sv2/` directory under the install
+  directory when those settings are absent. Before, the keys defaulted to `/tmp/cashstratum`, so a
+  reboot generated a new authority key and broke every client that pinned the old one. A setting or
+  key file you already have is never changed, and keys left in `/tmp/cashstratum` by an earlier run
+  are copied across on upgrade. The solo installer's regression tests cover a fresh install, a rerun, an
+  operator-set path, an existing key file and a non-SV2 install; the general installer's key
+  handling is tested by running its exact helper call, including the unparseable-configuration
+  warning (helper exit status 3), since the installer itself is interactive.
+- **Stratum V2: a channel's difficulty is held at the floor.** The floor is the pool
+  `mindiff`, `highdiff` on a highdiff port, or the miner's own per-miner floor (next entry). It now
+  holds when the channel opens, when the client sends `UpdateChannel` and on every vardiff change.
+  `maxdiff`, when set, caps the result and wins over the floor, as for V1. The client's
+  `maximum_target` is applied last and can only make the target harder.
+- **Stratum V2: the V1 per-miner difficulty floors now apply.** The `useragent_diff` table (and its
+  built-in rental entries) is matched against the `SetupConnection` vendor, hardware version,
+  firmware and device id; `mindiff_overrides` is matched against the worker part of the
+  `user_identity`. V1 precedence and the `[mindiff, maxdiff]` clamp are the same. On a highdiff
+  port the per-miner floor **replaces** `highdiff`, even when lower, as in V1: NiceHash at 500,000
+  on a 1,000,000 highdiff port floats from 500,000. With no per-miner floor, `highdiff` applies.
+  Before, SV2 channels ignored these tables.
+- **Stratum V2: `+d=` difficulty in the user identity.** SV2 has no password field, so a `+d=<N>`
+  or `+diff=<N>` segment in the `user_identity` (`addr.rig1+d=5000`, or `addr.rig1+d=5000.miner1`
+  behind an SRI translator) does what `d=` in a V1 password does. The token is optional: one port
+  serves everyone, and a miner without it gets vardiff.
+  - It pins the channel's difficulty, clamped to `[mindiff, maxdiff]` and raised to a rental
+    floor. Vardiff and `UpdateChannel` hashrate re-derivation do not move it.
+  - The segment is removed before the address check, worker naming, stats and `mindiff_overrides`.
+  - An invalid value (`d=5k`, `d=0`, `D=5000`, or a fraction such as `d=1.5`) is removed whole,
+    ignored and logged, as in a V1 password; a fraction never becomes part of the worker name.
+  - A pinned channel follows the client's `maximum_target` both ways: a stricter one raises it, a
+    later, easier one brings it back to exactly the pin. A `d=` above 1e15, the largest channel
+    difficulty, is capped there.
+- **Stratum V2: disconnect reasons reach each session.** A connection dropped for a protocol or
+  encryption error, EOF, reset or idle close now shows its reason (`sv2_proto`, `sv2_encrypt`,
+  `peer_eof`, `peer_reset`, `idle_drop`) on each channel's `Dropped client` line and in the
+  worker's `disconnects` and `lastdisconnectreason`; before, every SV2 channel showed `other`, including when the connection is dropped while one of its frames is being handled.
+  A `dropall` shows `dropall` and is not counted as a disconnect; a channel the client closes
+  itself still shows `other`.
+- **`version_mask` accepts short hex.** One to eight hex digits in any case, zero-padded (so
+  `"0"` or `"e000"` work). A zero value turns version rolling off; any other valid value sets the mask. A
+  JSON number is accepted only as `0`. Anything else
+  logs an `Invalid version_mask` warning that names the value and the default `1fffe000`, instead of
+  silently falling back.
+- **Startup refuses an unsafe socket directory.** An existing socket directory that is not a real
+  directory, is owned by another user, is world-writable, or is group-writable for a group other than
+  the daemon's now stops the daemon. `-T` checks an existing directory too (a root `-T` skips only
+  the owner check, since it cannot know which user the daemon will run as).
+- **Pid files are written with mode 0640.**
+- **A V1 `ntime` must be exactly 8 hex digits.**
+- **Solo SV2 channels never get the pool's `coinb2`**, so the pool fee outputs cannot reach a solo
+  miner's coinbase.
+- **Stale Job Declaration shares are counted** as stale rejects in the share statistics.
+- **CI: Stratum V2 is built and unit-tested on every pull request.** A new `sv2-build` job builds
+  with `--enable-sv2` and runs `make -C test check` on GitHub-hosted runners, including forks and
+  the public repo. It fails with a clear message if the bundled `secp256k1` sources are incomplete.
+  Checked on a Linux test box: an intact tree passed 27 of 27 tests; a tree missing
+  `bitcoin_secp.m4` is rejected by the new check, where without it the build died inside
+  `secp256k1`'s own configure.
+- **CI: the full Stratum V2 regtest end-to-end test runs on every pull request.** On
+  `cashstratum/dev` it runs in its own job on a dedicated self-hosted runner, separate from the V1
+  money gate, so the two fixed-port suites never overlap; elsewhere the same job runs the lighter
+  `hosted` profile on a GitHub-hosted runner. The workflows pick self-hosted runners only for
+  `cashstratum/dev`, so a public or fork pull request never reaches one. The test caches
+  the translator it downloads in `SV2_TRANSLATOR_CACHE` (default `~/.cache/cashstratum-sv2`), re-checking its sha256 on every
+  use, so only the first run fetches it. It also refuses SV2 test ports above 4000, which the
+  daemon treats as highdiff ports. The end-to-end test also asserts that a translator requiring
+  extension `0x0002` is answered with `RequestExtensions.Error` and refuses the pool.
+- **CI: regtest gates run Bitcoin Cash Node 29.2.0**, the current release, instead of 29.1.0.
+  The pin is set once per workflow and the download is still checked against its sha256. The
+  self-hosted runner keeps each version under `/opt/bchn-<version>`, so the pin picks the binary.
+- **Tests: `RequestExtensions` and the tip bridge.** `RequestExtensions` (`0x0001`) has a fuzz
+  branch with a reference decoder and a boundary sweep, plus a dispatch test for the Mining and Job
+  Declaration servers (reply after setup, silence before it, `unsupported=[2]`, discarded
+  channel-bit and other-extension frames). The `sv2_bridge` tests pin the 2x `nbits` window at its
+  edges: exact 2x and one step past it in both directions and across an exponent byte, the 34/35-byte
+  compact size limit, and 1- and 2-byte sizes. Of 13 mutants of the range check, all fail the suite
+  except two that are provably equivalent at factor 2.
+- **Stratum V2: channel limits.** Mining channels are now capped per connection
+  (`sv2_max_client_channels`, default 1024), per source address (`sv2_max_source_channels`,
+  where an IPv6 source is its /64) and pool-wide (`sv2_max_channels`, default 4096). An open past
+  a limit gets `channel-limit-reached`. At startup a per-source or pool-wide limit set below the
+  limit it contains is raised to it, with a warning.
+- **Control characters are refused in worker names.** A V1 username or an SV2 `user_identity`
+  containing a control character (below 0x20, or 0x7f) is refused; over SV2 the channel open gets
+  `invalid-username`. A newline in a worker name could otherwise forge log lines.
+- **Stratum V2: a block found by an SV2 miner with no worker name** is now logged in the
+  `Block N solved by ... accepted on SV2/JD` form that the operator API and `cashtop` parse.
+- **Stratum V2: `RequestExtensions` (extension `0x0001`) is answered.** An empty request gets
+  `RequestExtensions.Success`; any other gets `RequestExtensions.Error` listing every requested
+  extension as unsupported. No optional extension is implemented.
+- **Docs: Stratum V2 operator guide.** New [docs/sv2.md](docs/sv2.md) covers building, the
+  installer flags, every SV2 configuration key, Noise key custody and the pool URL, firewall
+  exposure, share difficulty, payout identity, client setup (SV2 firmware and the SRI
+  translator), logs, troubleshooting, the regtest end-to-end test and known limitations. The
+  README, installation guide and security hardening notes gain SV2 sections.
 
 ## 1.9.0 — 2026-11-22
 

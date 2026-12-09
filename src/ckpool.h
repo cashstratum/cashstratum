@@ -334,6 +334,9 @@ struct ckpool_instance {
 	 * job declaration. Presence enables the JD client for that upstream and
 	 * requires an SV2 proxyurl plus a mining IPC socket. */
 	char **proxyjds;
+	/* Entries in proxyjds, the proxies in the config, as proxies added
+	 * later have ids beyond it. Read with proxy_jds(). */
+	int proxyjds_count;
 
 	/* Passthrough redirect options */
 	int redirecturls;
@@ -368,12 +371,37 @@ struct ckpool_instance {
 	/* Optional paths to Noise authority / server static key material. */
 	char *sv2_authority_key;
 	char *sv2_static_key;
+	/* Most SV2 mining channels in total, from any one source address, and on
+	 * any one connection. 0 = default, see max_channels(),
+	 * max_source_channels() and max_client_channels(). */
+	int sv2_max_channels;
+	int sv2_max_source_channels;
+	int sv2_max_client_channels;
 	/* Per-serverurl: true if this bind is SV2 (binary), not SV1 JSON. */
 	bool *server_sv2;
 	/* Per-serverurl: true if SV2 bind is Job Declaration (not Mining). */
 	bool *server_sv2_jd;
 #endif
 };
+
+/* Most work kept at once, by the stratifier and by the generator for an
+ * upstream, far more than a pool or upstream makes in the 10 minutes it's
+ * kept for */
+#define MAX_WORKBASES	1024
+
+/* Raise any SV2 channel limit configured below the limit it contains, with a
+ * warning: per-source to at least per-connection, pool-wide to at least
+ * per-source. Defined in sv2_strat.c, only built with SV2 support. */
+void sv2_strat_check_limits(void);
+
+/* The JD server url of proxy id, if it has one. Only proxies from the config
+ * can, and proxies added later have ids beyond those. */
+static inline const char *proxy_jds(const int id)
+{
+	if (id < 0 || id >= ckpool.proxyjds_count || !ckpool.proxyjds)
+		return NULL;
+	return ckpool.proxyjds[id];
+}
 
 enum stratum_msgtype {
 	SM_RECONNECT = 0,

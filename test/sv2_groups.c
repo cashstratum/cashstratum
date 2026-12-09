@@ -654,7 +654,7 @@ static void setup_client(int64_t id, const char *address)
 	size_t len;
 
 	expected_client = id;
-	sv2_strat_note_client(id, address, 0);
+	sv2_strat_note_client(id, address, 0, 0);
 	require(sv2_encode_setup_connection(payload, sizeof(payload), &len, &setup),
 		"encode setup");
 	send_request(SV2_MSG_SETUP_CONNECTION, payload, len, true);
@@ -950,7 +950,7 @@ static void check_miner_floor(bool extended)
 
 	/* The SetupConnection strings are what the floor is looked up by */
 	expected_client = 1;
-	sv2_strat_note_client(1, "192.0.2.1", 0);
+	sv2_strat_note_client(1, "192.0.2.1", 0, 0);
 	snprintf(setup.vendor, sizeof(setup.vendor), "RentalCo");
 	snprintf(setup.firmware, sizeof(setup.firmware), "proxy\x01v2");
 	snprintf(setup.device_id, sizeof(setup.device_id), "rig-7");
@@ -1125,7 +1125,7 @@ static void check_identity_diff(bool extended)
 	ckpool.mindiff = ckpool.startdiff = 1;
 	ckpool.maxdiff = 0;
 	expected_client = 1;
-	sv2_strat_note_client(1, "192.0.2.1", 0);
+	sv2_strat_note_client(1, "192.0.2.1", 0, 0);
 	snprintf(setup.vendor, sizeof(setup.vendor), "vendor");
 	require(sv2_encode_setup_connection(payload, sizeof(payload), &len, &setup),
 		"encode setup");
@@ -1806,16 +1806,16 @@ static void check_passthrough_cap(void)
 	struct sv2_parent *p;
 
 	ckpool.maxsubclients = 2;
-	require(sv2_strat_note_client(a | 1, "192.0.2.1", 0) &&
-		sv2_strat_note_client(a | 2, "192.0.2.1", 0), "two subclients");
-	require(sv2_strat_note_client(a | 2, "192.0.2.1", 0), "one already there is no more");
-	require(!sv2_strat_note_client(a | 3, "192.0.2.1", 0), "a third refused");
+	require(sv2_strat_note_client(a | 1, "192.0.2.1", 0, 0) &&
+		sv2_strat_note_client(a | 2, "192.0.2.1", 0, 0), "two subclients");
+	require(sv2_strat_note_client(a | 2, "192.0.2.1", 0, 0), "one already there is no more");
+	require(!sv2_strat_note_client(a | 3, "192.0.2.1", 0, 0), "a third refused");
 	require(!client_get(a | 3, true) && HASH_COUNT(sv2_clients) == 2,
 		"nor created by a frame");
-	require(sv2_strat_note_client(b | 1, "192.0.2.1", 0) &&
-		sv2_strat_note_client(3, "192.0.2.1", 0), "other passthroughs and direct clients unaffected");
+	require(sv2_strat_note_client(b | 1, "192.0.2.1", 0, 0) &&
+		sv2_strat_note_client(3, "192.0.2.1", 0, 0), "other passthroughs and direct clients unaffected");
 	sv2_strat_drop_client(a | 1);
-	require(sv2_strat_note_client(a | 3, "192.0.2.1", 0), "room again after a drop");
+	require(sv2_strat_note_client(a | 3, "192.0.2.1", 0, 0), "room again after a drop");
 	HASH_FIND_I64(sv2_parents, &(int64_t){7}, p);
 	require(p && p->clients == 2, "counted");
 	sv2_strat_drop_all();

@@ -128,6 +128,10 @@ void logmsg(int loglevel, const char *fmt, ...)
 		fprintf(stderr, "Zero length string sent to logmsg\n");
 		goto out;
 	}
+	/* One message is one line. A control character in it can only have
+	 * come from a string a client or peer sent, and a newline or carriage
+	 * return would let that string start a forged line of its own. */
+	sanitise_log_text(buf);
 	get_timestamp(stamp);
 	if (loglevel <= LOG_ERR && errno != 0)
 		ASPRINTF(&log, "%s %s with errno %d: %s\n", stamp, buf, errno, strerror(errno));

@@ -44,7 +44,7 @@ struct { bool redirector, passthrough, node; } ckpool;
 typedef struct { int lock; } cdata_t;
 typedef struct {
     char *buf; unsigned long bufofs; int fd, server;
-    int64_t id; char address_name[64];
+    int64_t id; char address_name[64]; int port;
     bool remote, passthrough, got_msg, invalid;
 } client_instance_t;
 static int delivered;

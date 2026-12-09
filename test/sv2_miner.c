@@ -300,6 +300,9 @@ static int read_frame(uint8_t **plain, size_t *plainlen, int timeout_ms)
 	}
 }
 
+/* SetupConnection vendor; -V replaces it to probe how the pool treats one */
+static const char *setup_vendor = "cashstratum-test";
+
 static bool send_setup(uint32_t flags)
 {
 	struct sv2_setup_connection sc;
@@ -312,7 +315,7 @@ static bool send_setup(uint32_t flags)
 	sc.max_version = 2;
 	sc.flags = flags;
 	snprintf(sc.endpoint_host, sizeof(sc.endpoint_host), "127.0.0.1");
-	snprintf(sc.vendor, sizeof(sc.vendor), "cashstratum-test");
+	snprintf(sc.vendor, sizeof(sc.vendor), "%s", setup_vendor);
 	snprintf(sc.hardware_version, sizeof(sc.hardware_version), "cpu");
 	snprintf(sc.firmware, sizeof(sc.firmware), "sv2_miner");
 	return sv2_encode_setup_connection(buf, sizeof(buf), &len, &sc) &&
@@ -816,7 +819,8 @@ static void usage(void)
 		"usage: sv2_miner -o host:port -k authority_pubkey [-u user_identity]\n"
 		"                 [-m mine|setup|extended|garbage|bench] [-f setup_flags]\n"
 		"                 [-x min_extranonce_size] [-r nominal_hashrate]\n"
-		"                 [-n shares] [-t threads] [-T timeout_seconds]\n");
+		"                 [-n shares] [-t threads] [-T timeout_seconds]\n"
+		"                 [-V setup_vendor]\n");
 }
 
 int main(int argc, char **argv)
@@ -832,7 +836,7 @@ int main(int argc, char **argv)
 
 	memset(&st, 0, sizeof(st));
 	st.want_shares = 1;
-	while ((opt = getopt(argc, argv, "o:k:u:m:f:x:r:n:t:T:")) != -1) {
+	while ((opt = getopt(argc, argv, "o:k:u:m:f:x:r:n:t:T:V:")) != -1) {
 		switch (opt) {
 		case 'o': url = optarg; break;
 		case 'k': authority = optarg; break;
@@ -859,6 +863,7 @@ int main(int argc, char **argv)
 		case 'n': st.want_shares = atoi(optarg); break;
 		case 't': nthreads = atoi(optarg); break;
 		case 'T': timeout = atoi(optarg); break;
+		case 'V': setup_vendor = optarg; break;
 		default:
 			usage();
 			return 2;

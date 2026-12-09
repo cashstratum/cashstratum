@@ -1597,6 +1597,68 @@ const int hex2bin_tbl[256] = {
 	-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
 };
 
+/* Replace, in place, every byte outside printable ASCII (0x20 to 0x7e) with
+ * '?'. For strings a client sends that are stored or logged as text, such as
+ * a stratum user agent: a newline in one could otherwise start a forged log
+ * line, and other control or high bytes could carry terminal escapes into a
+ * console or a log viewer. Returns s; NULL is returned as is. */
+char *sanitise_printable(char *s)
+{
+	unsigned char *p;
+
+	if (!s)
+		return s;
+	for (p = (unsigned char *)s; *p; p++) {
+		if (*p < 0x20 || *p > 0x7e)
+			*p = '?';
+	}
+	return s;
+}
+
+/* sanitise_printable(), then cut to CLIENT_STR_MAX bytes: the form a client
+ * string such as a user agent is stored in. Returns s. */
+char *sanitise_client_str(char *s)
+{
+	if (!s)
+		return s;
+	if (strlen(s) > CLIENT_STR_MAX)
+		s[CLIENT_STR_MAX] = '\0';
+	return sanitise_printable(s);
+}
+
+/* A copy of s in the form sanitise_client_str() leaves it; NULL for NULL. */
+char *strdup_client_str(const char *s)
+{
+	if (!s)
+		return NULL;
+	return sanitise_client_str(strndup(s, CLIENT_STR_MAX));
+}
+
+/* What the logger applies to every message before writing it: one message is
+ * one line, so each control byte but a tab, and DEL, becomes '?'. Bytes from
+ * 0x80 up are kept, so a UTF-8 worker name still reads as itself. */
+void sanitise_log_text(char *s)
+{
+	unsigned char *p;
+
+	for (p = (unsigned char *)s; *p; p++) {
+		if ((*p < 0x20 && *p != '\t') || *p == 0x7f)
+			*p = '?';
+	}
+}
+
+/* address and port as one token: "a.b.c.d:port", or "[v6]:port" for an
+ * address holding a ':'. A port of 0 means it is not known. */
+void format_ipport(char *buf, size_t len, const char *address, int port)
+{
+	if (!address || !address[0])
+		address = "unknown";
+	if (strchr(address, ':'))
+		snprintf(buf, len, "[%s]:%d", address, port);
+	else
+		snprintf(buf, len, "%s:%d", address, port);
+}
+
 const char *workername_error(const char *workername)
 {
 	const unsigned char *p;

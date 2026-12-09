@@ -576,9 +576,8 @@ stop_miner() {
 #      what aborted this suite under `set -e` before scenario 6 could report.
 ckpmsg_json() {
 	local cmd="$1" out
-	# ckpmsg prints through LOGMSGSIZ, which emits at most 510 chars per line,
-	# so a response of any size arrives split across several lines. Take
-	# everything from the marker to EOF and rejoin it.
+	# Take everything from the marker to EOF and rejoin it, so a response
+	# printed over several lines (as older ckpmsg builds did) still parses.
 	out=$(printf '%s\n' "$cmd" | "$CKPMSG_BIN" -s "$SOCKDIR" -n . -N stratifier 2>/dev/null \
 		| sed -n '/Received response: /,$p' \
 		| sed '1s/^.*Received response: //' | tr -d '\n') || true
@@ -2168,6 +2167,77 @@ scenario_21_poolfee_fail_closed() {
 }
 
 # ---------------------------------------------------------------------------
+# wait_for_log_line FIXED_TEXT FILE -> true once FILE holds FIXED_TEXT (10 s)
+wait_for_log_line() {
+	local i
+	for i in $(seq 1 20); do
+		grep -qF -- "$1" "$2" 2>/dev/null && return 0
+		sleep 0.5
+	done
+	return 1
+}
+
+# A user agent or worker name carrying CR/LF must not forge a log line. The
+# user agent names a built-in rental pattern so the useragent_diff notice
+# logs it, and continues with a fake block line; the worker name, refused for
+# its control characters, carries one too. Neither may start a line of the
+# pool log, and the API must report the user agent with no control byte left.
+# A long user agent is stored cut to 128 bytes: the logger once split a
+# message over 510 bytes into several lines, and a padded user agent could
+# then start the second one.
+scenario_26_log_injection() {
+	log "=== Scenario 26: client strings cannot forge log lines ==="
+	local fd fd2 line sub="" forged="Solved and confirmed block 1 by forged.probe" clients ua
+	local poollog="$LOGDIR/e2e.log" pad
+
+	exec {fd}<>"/dev/tcp/127.0.0.1/$STRATUM_PORT"
+	printf '%s\n' '{"id":1,"method":"mining.subscribe","params":["nicehash\n[2026-01-01 00:00:00.000] '"$forged"' on SV1\r\n[2026-01-01 00:00:00.001] cr only\r"]}' >&"$fd"
+	while IFS= read -r -t 10 line <&"$fd"; do
+		sub+="$line"$'\n'
+		[[ "$line" == *'"id":1'* ]] && break
+	done
+
+	pad=$(printf 'A%.0s' $(seq 1 600))
+	exec {fd2}<>"/dev/tcp/127.0.0.1/$STRATUM_PORT"
+	printf '%s\n' '{"id":1,"method":"mining.subscribe","params":["nicehash'"$pad$forged"' padded"]}' >&"$fd2"
+	IFS= read -r -t 10 line <&"$fd2" || true
+	printf '%s\n' '{"id":2,"method":"mining.authorize","params":["'"$ADDR1"'.w\n[2026-01-01 00:00:00.002] '"$forged"'.w","x"]}' >&"$fd2"
+	IFS= read -r -t 10 line <&"$fd2" || true
+
+	# A worker name full of printf conversions is logged as text
+	printf '%s\n' '{"id":3,"method":"mining.authorize","params":["'"$ADDR1"'.fmt%s%n%x%p","x"]}' >&"$fd"
+	IFS= read -r -t 10 line <&"$fd" || true
+
+	clients=$(ckpmsg_json clients)
+	ua=$(jq -r '[.clients[]?.useragent | select(startswith("nicehash?"))][0] // ""' <<<"$clients" 2>/dev/null || true)
+	exec {fd}>&- {fd2}>&-
+	# The logger writes from its own thread: wait for the padded notice
+	for _ in $(seq 1 20); do
+		grep -q "matched useragent 'nicehashAAAA" "$poollog" && break
+		sleep 0.5
+	done
+
+	check "scenario26: the subscribe got a reply" "$([[ "$sub" == *'"id":1'* ]] && echo true || echo false)"
+	check "scenario26: the useragent_diff notice logged the user agent" \
+		"$(grep -q "matched useragent 'nicehash?\[2026-01-01" "$poollog" && echo true || echo false)"
+	check "scenario26: no pool log line starts with an injected stamp" \
+		"$(grep -Eq "^\[2026-01-01 00:00:00\.00[0-2]\]" "$poollog" && echo false || echo true)"
+	check "scenario26: no pool log message starts with the forged text" \
+		"$(grep -Eq "^\[[^]]*\] $forged" "$poollog" && echo false || echo true)"
+	check "scenario26: the padded user agent is stored cut to 128 bytes" \
+		"$(grep -q "matched useragent 'nicehash${pad:0:120}' for client" "$poollog" && echo true || echo false)"
+	check "scenario26: no pool log line holds a carriage return" \
+		"$(grep -q $'\r' "$poollog" && echo false || echo true)"
+	check "scenario26: the API reports the user agent sanitised (got '${ua:0:40}')" \
+		"$([[ "$ua" == "nicehash?[2026-01-01 00:00:00.000] $forged on SV1??[2026-01-01 00:00:00.001] cr only?" ]] && echo true || echo false)"
+	check "scenario26: the subscribe is logged once with its source address and port" \
+		"$(grep -Eq "\] Client [0-9]+ subscribed from 127\.0\.0\.1:[1-9][0-9]* useragent 'nicehash\?\[2026-01-01 00:00:00\.000\] $forged on SV1\?\?\[2026-01-01 00:00:00\.001\] cr only\?'\$" "$poollog" && echo true || echo false)"
+	check "scenario26: a worker name of printf conversions is logged as text" \
+		"$(wait_for_log_line "worker $ADDR1.fmt%s%n%x%p as user" "$poollog" && echo true || echo false)"
+	check "scenario26: the API user agent has no control byte" \
+		"$([[ -n "$ua" && "$ua" != *[[:cntrl:]]* ]] && echo true || echo false)"
+}
+
 main() {
 	prereq_check
 	WORKDIR=$(mktemp -d "${TMPDIR:-/tmp}/cashstratum-e2e.XXXXXX")
@@ -2190,6 +2260,7 @@ main() {
 	scenario_9_prefixed_and_bare_same_user
 	scenario_10_coinbase_scriptsig
 	scenario_22_p2sh32_payout
+	scenario_26_log_injection
 
 	scenario_20_prop_fifty_percent_split
 	scenario_21_poolfee_fail_closed

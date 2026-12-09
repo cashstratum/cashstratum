@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"cashstratumapi/internal/poolfmt"
+	"cashstratumapi/internal/textsafe"
 )
 
 const (
@@ -294,6 +295,7 @@ func handleUsers(w http.ResponseWriter, r *http.Request) {
 		} else {
 			delete(obj, "worker")
 		}
+		textsafe.CleanTree(obj)
 		users = append(users, obj)
 	}
 

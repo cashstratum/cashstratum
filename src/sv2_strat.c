@@ -77,6 +77,7 @@ struct sv2_client {
 	uint32_t flags;
 	uint32_t next_channel_id;
 	char address[INET6_ADDRSTRLEN];
+	int port; /* source port, 0 when unknown */
 	int server;
 	/* The SetupConnection strings the useragent_diff table is matched
 	 * against, see setup_useragent(). Fixed once setup_ok is set. */
@@ -1549,13 +1550,12 @@ static void push_set_target(struct sv2_channel *ch)
  * place of the V1 subscribe useragent: the SetupConnection vendor,
  * hardware_version, firmware and device_id, those that are set, space
  * separated, so a pattern can match whichever one a rental service or proxy
- * identifies itself in. Control characters are replaced, since it is logged.
+ * identifies itself in. handle_setup() has already made each part printable.
  */
 static void setup_useragent(char *out, size_t outsz, const struct sv2_setup_connection *sc)
 {
 	const char *parts[] = { sc->vendor, sc->hardware_version, sc->firmware, sc->device_id };
 	size_t len = 0, i;
-	char *p;
 
 	out[0] = '\0';
 	for (i = 0; i < sizeof(parts) / sizeof(parts[0]); i++) {
@@ -1564,10 +1564,6 @@ static void setup_useragent(char *out, size_t outsz, const struct sv2_setup_conn
 		len += snprintf(out + len, outsz - len, "%s%s", len ? " " : "", parts[i]);
 		if (len >= outsz)
 			break;
-	}
-	for (p = out; *p; p++) {
-		if ((unsigned char)*p < 0x20 || *p == 0x7f)
-			*p = '?';
 	}
 }
 
@@ -1591,6 +1587,13 @@ static uint8_t *handle_setup(struct sv2_client *c, const uint8_t *payload,
 	}
 	if (!sv2_decode_setup_connection(payload, len, &sc))
 		return NULL;
+	/* The client's strings are logged, and matched against the
+	 * useragent_diff table: keep them printable and capped */
+	sanitise_printable(sc.endpoint_host);
+	sanitise_client_str(sc.vendor);
+	sanitise_client_str(sc.hardware_version);
+	sanitise_client_str(sc.firmware);
+	sanitise_client_str(sc.device_id);
 	if (sc.protocol != SV2_PROTOCOL_MINING) {
 		memset(&err, 0, sizeof(err));
 		snprintf(err.error_code, sizeof(err.error_code), "unsupported-protocol");
@@ -1647,6 +1650,13 @@ static uint8_t *handle_setup(struct sv2_client *c, const uint8_t *payload,
 		ok.flags |= SV2_FLAG_REQUIRES_FIXED_VERSION;
 	if (!sv2_encode_setup_connection_success(pbuf, sizeof(pbuf), &plen, &ok))
 		return NULL;
+	{
+		char ipport[IPPORT_STRLEN];
+
+		format_ipport(ipport, sizeof(ipport), c->address, c->port);
+		LOGNOTICE("SV2 client %"PRId64" connected from %s vendor '%s' firmware '%s'",
+			  c->client_id, ipport, sc.vendor, sc.firmware);
+	}
 	LOGNOTICE("SV2 SetupConnection ok client %"PRId64" vendor=%s%s",
 		  c->client_id, sc.vendor,
 		  (sc.flags & SV2_FLAG_REQUIRES_WORK_SELECTION) ? " work-selection" : "");
@@ -2692,7 +2702,7 @@ static uint8_t *handle_submit_extended(struct sv2_client *c, const uint8_t *payl
 }
 
 /* Called from connector when client is first accepted — store address/server */
-bool sv2_strat_note_client(int64_t client_id, const char *address, int server)
+bool sv2_strat_note_client(int64_t client_id, const char *address, int port, int server)
 {
 	struct sv2_client *c = client_get(client_id, true);
 
@@ -2702,6 +2712,7 @@ bool sv2_strat_note_client(int64_t client_id, const char *address, int server)
 	mutex_lock(&sv2_lock);
 	if (address && !c->address[0]) {
 		snprintf(c->address, sizeof(c->address), "%s", address);
+		c->port = port;
 		c->server = server;
 	}
 	mutex_unlock(&sv2_lock);

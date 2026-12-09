@@ -152,8 +152,15 @@ func ParseLineIn(line string, loc *time.Location) Event {
 	return ev
 }
 
-// ParseBody parses the part of a log line after the timestamp prefix.
+// ParseBody parses the part of a log line after the timestamp prefix. Every
+// string field of the result is passed through textsafe.Clean.
 func ParseBody(body string) Event {
+	ev := parseBody(body)
+	ev.clean()
+	return ev
+}
+
+func parseBody(body string) Event {
 	body = trimLine(body)
 	if body == "" {
 		return Event{}

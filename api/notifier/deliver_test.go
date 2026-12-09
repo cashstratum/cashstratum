@@ -129,12 +129,12 @@ func TestDeliver_AllSixHeadersPresentOnRealSend(t *testing.T) {
 	h := got[0].headers
 
 	checks := map[string]string{
-		"Content-Type":            "application/json; charset=utf-8",
-		"User-Agent":              "cashstratum-notifier/1",
-		"X-Blocksniper-Event":     envFields.Event,
-		"X-Blocksniper-Delivery":  envFields.EventID,
-		"X-CashStratum-Event":     envFields.Event,
-		"X-CashStratum-Delivery":  envFields.EventID,
+		"Content-Type":           "application/json; charset=utf-8",
+		"User-Agent":             "cashstratum-notifier/1",
+		"X-Blocksniper-Event":    envFields.Event,
+		"X-Blocksniper-Delivery": envFields.EventID,
+		"X-CashStratum-Event":    envFields.Event,
+		"X-CashStratum-Delivery": envFields.EventID,
 	}
 	for name, want := range checks {
 		if got := h.Get(name); got != want {

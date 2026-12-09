@@ -23,7 +23,7 @@ import (
 	"cashstratumapi/internal/poolindex"
 )
 
-const version = "1.10.0"
+const version = "1.10.1"
 
 type options struct {
 	showVersion     bool
@@ -246,7 +246,7 @@ func run(args []string, getenv func(string) string, stdout, stderr io.Writer) in
 		}
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
-		if err := enc.Encode(prov.Snapshot()); err != nil {
+		if err := enc.Encode(prov.Snapshot().Clean()); err != nil {
 			fmt.Fprintln(stderr, "cashtop:", err)
 			return 1
 		}

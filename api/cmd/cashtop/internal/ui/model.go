@@ -124,7 +124,7 @@ func New(p Provider, o Options) *Model {
 		m.theme = ThemeFor(o.Caps)
 	}
 	if p != nil {
-		m.snap = p.Snapshot()
+		m.snap = p.Snapshot().Clean()
 	}
 	ctx := m.ctx()
 	for _, f := range overlayFactories {
@@ -169,6 +169,7 @@ func (m *Model) poll() tea.Cmd {
 
 // Update handles one message.
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	msg = cleanMsg(msg)
 	var cmds []tea.Cmd
 	ctx := m.ctx()
 

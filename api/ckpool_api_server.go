@@ -29,6 +29,7 @@ import (
 	"cashstratumapi/internal/apitypes"
 	"cashstratumapi/internal/cashaddr"
 	"cashstratumapi/internal/ckconf"
+	"cashstratumapi/internal/textsafe"
 )
 
 const (
@@ -490,6 +491,29 @@ func fillRejectReason(rec *ShareRecord) {
 	rec.RejectReason = &reason
 }
 
+// cleanShareRecord passes every string of a sharelog record through
+// textsafe.Clean, including a string-valued "error".
+func cleanShareRecord(rec *ShareRecord) {
+	for _, p := range []*string{
+		&rec.Enonce1, &rec.Nonce2, &rec.Nonce, &rec.Ntime, &rec.Hash,
+		&rec.CreateDate, &rec.CreateBy, &rec.CreateCode, &rec.CreateInet,
+		&rec.Workername, &rec.Worker, &rec.Username, &rec.Address, &rec.Agent,
+		&rec.VersionMask,
+	} {
+		*p = textsafe.Clean(*p)
+	}
+	if rec.RejectReason != nil {
+		r := textsafe.Clean(*rec.RejectReason)
+		rec.RejectReason = &r
+	}
+	var e string
+	if len(rec.Error) > 0 && json.Unmarshal(rec.Error, &e) == nil {
+		if c := textsafe.Clean(e); c != e {
+			rec.Error, _ = json.Marshal(c)
+		}
+	}
+}
+
 // lastLines returns at most the final n lines of command output, replacing the
 // `| tail -n` that the handlers used to get from a shell. Always returns a
 // non-nil slice so the JSON encodes as [] rather than null.
@@ -502,11 +526,12 @@ func lastLines(output []byte, n int) []string {
 	if len(lines) > n {
 		lines = lines[len(lines)-n:]
 	}
-	return lines
+	return textsafe.Lines(lines)
 }
 
 // tailFileLines returns up to the last n newline-delimited lines from path
-// without spawning a child process. For large files (> 256KB) it seeks
+// without spawning a child process. Each line is passed through
+// textsafe.Clean: log lines carry miner-chosen strings. For large files (> 256KB) it seeks
 // backwards from EOF in 256KB chunks to locate the start of the last n lines
 // before scanning forward with a 4MB max-token buffer.
 func tailFileLines(path string, n int) ([]string, error) {
@@ -567,7 +592,7 @@ scanForward:
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	lines := []string{}
 	for scanner.Scan() {
-		lines = append(lines, scanner.Text())
+		lines = append(lines, textsafe.Clean(scanner.Text()))
 		if len(lines) >= 2*n {
 			kept := copy(lines, lines[len(lines)-n:])
 			lines = lines[:kept]
@@ -587,7 +612,8 @@ scanForward:
 // lines matching pattern (plus optional before/after contextLines, matching
 // grep -C behavior) without spawning a child process. If pattern is not a
 // valid regular expression, it falls back to literal matching via
-// regexp.QuoteMeta.
+// regexp.QuoteMeta. Matching runs on the raw line; the returned lines are
+// passed through textsafe.Clean.
 func grepFileLines(path string, pattern string, ignoreCase bool, contextLines int, maxMatches int) ([]string, error) {
 	if maxMatches <= 0 {
 		return []string{}, nil
@@ -619,7 +645,7 @@ func grepFileLines(path string, pattern string, ignoreCase bool, contextLines in
 
 	results := []string{}
 	emit := func(line string) {
-		results = append(results, line)
+		results = append(results, textsafe.Clean(line))
 		if len(results) >= 2*maxMatches {
 			kept := copy(results, results[len(results)-maxMatches:])
 			results = results[:kept]
@@ -910,12 +936,13 @@ func handleFindBlock(w http.ResponseWriter, r *http.Request) {
 	_, logStatErr := os.Stat(logPath)
 	logMissing := os.IsNotExist(logStatErr)
 
-	// Search patterns
+	// Search patterns. Each must open the message, right after the stamp:
+	// a client string quoted inside another message can hold the same words.
 	patterns := []string{
-		fmt.Sprintf("Solved and confirmed block %s", height),
-		fmt.Sprintf("Block %s solved.*accepted on SV2/JD", height),
-		fmt.Sprintf("BLOCK ACCEPTED.*height %s", height),
-		fmt.Sprintf("Found block.*%s", height),
+		fmt.Sprintf(`^\[[^\]]*\] Solved and confirmed block %s\b`, height),
+		fmt.Sprintf(`^\[[^\]]*\] Block %s solved.*accepted on SV2/JD`, height),
+		fmt.Sprintf(`^\[[^\]]*\] BLOCK ACCEPTED.*height %s`, height),
+		fmt.Sprintf(`^\[[^\]]*\] Found block.*%s`, height),
 	}
 
 	uniqueLines := []string{}
@@ -1275,14 +1302,14 @@ func handleUserFile(w http.ResponseWriter, r *http.Request) {
 		filterProbeWorkers(jsonContent)
 		annotateUserFileWorkers(jsonContent, username)
 		json.NewEncoder(w).Encode(UserFileResponse{
-			Username: username,
-			Content:  jsonContent,
+			Username: textsafe.Clean(username),
+			Content:  textsafe.CleanTree(jsonContent),
 		})
 	} else {
-		// Return as raw string if not JSON
+		// Return as raw text if not JSON, keeping its line breaks.
 		json.NewEncoder(w).Encode(UserFileResponse{
-			Username: username,
-			Content:  string(data),
+			Username: textsafe.Clean(username),
+			Content:  strings.Join(textsafe.Lines(strings.Split(string(data), "\n")), "\n"),
 			Raw:      true,
 		})
 	}
@@ -1370,6 +1397,17 @@ func fetchNodeInfo(ctx context.Context, ep *ckconf.BtcdEndpoint) (*NodeInfo, err
 	}, nil
 }
 
+// The /stats figures, each read from a daemon message that opens right
+// after the "[stamp] " prefix.
+var (
+	statsHashrateRE = regexp.MustCompile(`^\[[^\]]*\] Pool:\{"hashrate1m":\s*"([^"]+)"`)
+	statsRuntimeRE  = regexp.MustCompile(`^\[[^\]]*\] Pool:\{"runtime":`)
+	statsWorkersRE  = regexp.MustCompile(`"Workers":\s*(\d+)`)
+	statsUsersRE    = regexp.MustCompile(`"Users":\s*(\d+)`)
+	statsWorkbaseRE = regexp.MustCompile(`^\[[^\]]*\] Stored local workbase with (\d+) transactions?$`)
+	statsHeightRE   = regexp.MustCompile(`^\[[^\]]*\] Json found entry height: (\d+)$`)
+)
+
 func handleStats(w http.ResponseWriter, r *http.Request) {
 	// Check cache
 	cacheKey := "stats"
@@ -1422,16 +1460,20 @@ func handleStats(w http.ResponseWriter, r *http.Request) {
 		for i := len(lines) - 1; i >= 0; i-- {
 			line := lines[i]
 
+			// Every figure comes from a whole daemon message, matched from the
+			// start of the text after the stamp. A client string quoted inside
+			// another message (a user agent in the subscribe line, an SV2
+			// vendor) can carry the same words, and must not feed /stats.
+
 			// Pool hashrate.
 			//
 			// ckpool writes an SI-suffixed string: "hashrate1m": "50.8P".
 			// The old pattern was ([0-9.E+]+), which matched "50.8" and threw
 			// the P away -- reporting 50.8 H/s for 50.8 PH/s, off by 10^15.
 			// Capture the whole quoted value and let the consumer scale it.
-			if response.Hashrate == nil && strings.Contains(line, `Pool:{"hashrate1m"`) {
-				re := regexp.MustCompile(`"hashrate1m":\s*"([^"]+)"`)
-				if matches := re.FindStringSubmatch(line); len(matches) > 1 {
-					hashrate := matches[1]
+			if response.Hashrate == nil {
+				if m := statsHashrateRE.FindStringSubmatch(line); len(m) > 1 {
+					hashrate := m[1]
 					response.Hashrate = &hashrate
 				}
 			}
@@ -1440,17 +1482,14 @@ func handleStats(w http.ResponseWriter, r *http.Request) {
 			//
 			// ckpool capitalises these on the pool summary line:
 			//     Pool:{"runtime": 60, ..., "Users": 1, "Workers": 1, ...}
-			// The old code matched lowercase `"workers":`, which occurs only on
-			// the PER-USER line, so Workers was read from whichever user
-			// happened to appear in the tail and Users -- having no lowercase
-			// spelling anywhere -- stayed 0 forever even with miners connected.
-			if response.Workers == 0 && strings.Contains(line, `Pool:{"runtime"`) {
-				if m := regexp.MustCompile(`"Workers":\s*(\d+)`).FindStringSubmatch(line); len(m) > 1 {
+			// Lowercase `"workers":` occurs only on the per-user line.
+			if response.Workers == 0 && statsRuntimeRE.MatchString(line) {
+				if m := statsWorkersRE.FindStringSubmatch(line); len(m) > 1 {
 					if workers, err := strconv.Atoi(m[1]); err == nil {
 						response.Workers = workers
 					}
 				}
-				if m := regexp.MustCompile(`"Users":\s*(\d+)`).FindStringSubmatch(line); len(m) > 1 {
+				if m := statsUsersRE.FindStringSubmatch(line); len(m) > 1 {
 					if users, err := strconv.Atoi(m[1]); err == nil {
 						response.Users = users
 					}
@@ -1458,20 +1497,18 @@ func handleStats(w http.ResponseWriter, r *http.Request) {
 			}
 
 			// Transaction count
-			if response.Transactions == 0 && strings.Contains(line, "Stored local workbase") {
-				re := regexp.MustCompile(`with (\d+) transactions?`)
-				if matches := re.FindStringSubmatch(line); len(matches) > 1 {
-					if txns, err := strconv.Atoi(matches[1]); err == nil {
+			if response.Transactions == 0 {
+				if m := statsWorkbaseRE.FindStringSubmatch(line); len(m) > 1 {
+					if txns, err := strconv.Atoi(m[1]); err == nil {
 						response.Transactions = txns
 					}
 				}
 			}
 
-			// Block height
-			if response.BlockHeight == nil && strings.Contains(strings.ToLower(line), "height") {
-				re := regexp.MustCompile(`height[:=]\s*(\d+)`)
-				if matches := re.FindStringSubmatch(line); len(matches) > 1 {
-					if height, err := strconv.Atoi(matches[1]); err == nil {
+			// Block height, only when the node did not answer
+			if response.BlockHeight == nil {
+				if m := statsHeightRE.FindStringSubmatch(line); len(m) > 1 {
+					if height, err := strconv.Atoi(m[1]); err == nil {
 						response.BlockHeight = &height
 					}
 				}
@@ -1520,7 +1557,7 @@ func handleUserLog(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(UserLogResponse{
 		Lines:     logLines,
 		Exists:    true,
-		Username:  username,
+		Username:  textsafe.Clean(username),
 		Timestamp: time.Now().Unix(),
 	})
 }
@@ -1794,6 +1831,7 @@ outer:
 						return true
 					}
 				}
+				cleanShareRecord(&rec)
 				if tailMode {
 					records = appendBounded(records, rec, limit)
 					return true

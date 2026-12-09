@@ -227,3 +227,21 @@ func TestSplitWorkerName(t *testing.T) {
 }
 
 func strPtr(s string) *string { return &s }
+
+// A block format quoted inside another message, as a client's user agent is
+// in the useragent_diff notice, is not a block event.
+func TestClassify_QuotedBlockTextProducesNothing(t *testing.T) {
+	cls, events := newTestClassifier(&fakeClock{t: time.Now()})
+
+	for _, line := range []string{
+		"[2026-08-30 23:26:26.000] useragent_diff pattern 'nicehash' matched useragent 'nicehash?[2026-08-30 23:26:26.000] Solved and confirmed block 968432 by x.probe on SV1' for client 1, applied difficulty 500000",
+		"[2026-08-30 23:26:26.000] useragent_diff pattern 'nicehash' matched useragent 'nicehash BLOCK ACCEPTED!' for client 2, applied difficulty 500000",
+		"[2026-08-30 23:26:26.000] Unhandled client 3 127.0.0.1 method Block 968433 solved by x accepted on SV2/JD",
+		"[2026-08-30 23:26:26.000] Unhandled client 4 127.0.0.1 method Submitted, but had block 968432 rejected",
+	} {
+		cls.feed(line)
+	}
+	if len(*events) != 0 {
+		t.Fatalf("got %d events, want 0 for quoted block text: %#v", len(*events), *events)
+	}
+}

@@ -76,6 +76,7 @@ struct client_instance {
 	struct sockaddr_storage address_storage;
 	struct sockaddr *address;
 	char address_name[INET6_ADDRSTRLEN];
+	int port; /* The peer's source port */
 
 	/* Which serverurl is this instance connected to */
 	int server;
@@ -444,6 +445,7 @@ static int accept_client(cdata_t *cdata, const int epfd, const uint64_t server)
 			return 0;
 	}
 
+	client->port = port;
 	keep_sockalive(fd);
 	noblock_socket(fd);
 
@@ -830,8 +832,10 @@ static void strip_reserved_keys(yyjson_mut_val *root, const bool strip_address)
 	/* Only a passthrough may carry SV2 frames, read before this, so an SV1
 	 * client behind one can't pass them upstream as its own */
 	yyjson_mut_obj_remove_key(root, "sv2");
-	if (strip_address)
+	if (strip_address) {
 		yyjson_mut_obj_remove_key(root, "address");
+		yyjson_mut_obj_remove_key(root, "port");
+	}
 }
 
 #ifdef HAVE_SV2
@@ -880,6 +884,7 @@ static bool passthrough_sv2_forward(client_instance_t *client, const uint8_t *fr
 	yyjson_mut_obj_add_sint(doc, root, "client_id", client->id);
 	if (!client->sv2_pt_noted) {
 		yyjson_mut_obj_add_str(doc, root, "address", client->address_name);
+		yyjson_mut_obj_add_int(doc, root, "port", client->port);
 		client->sv2_pt_noted = true;
 	}
 	yyjson_mut_obj_add_str(doc, root, "sv2", b64);
@@ -939,6 +944,8 @@ static void passthrough_sv2_recv(cdata_t *cdata, client_instance_t *client,
 {
 	const char *b64 = yyjson_mut_get_str(yyjson_mut_obj_get(root, "sv2"));
 	const char *address = yyjson_mut_get_str(yyjson_mut_obj_get(root, "address"));
+	yyjson_mut_val *portval = yyjson_mut_obj_get(root, "port");
+	int port = yyjson_mut_is_int(portval) ? (int)yyjson_mut_get_sint(portval) : 0;
 	uint8_t *frame, *rplain;
 	size_t len, rlen = 0;
 
@@ -963,9 +970,13 @@ static void passthrough_sv2_recv(cdata_t *cdata, client_instance_t *client,
 		 * must be an address, not anything the passthrough likes */
 		if (strlen(address) >= INET6_ADDRSTRLEN ||
 		    (inet_pton(AF_INET, address, &a4) != 1 &&
-		     inet_pton(AF_INET6, address, &a6) != 1))
+		     inet_pton(AF_INET6, address, &a6) != 1)) {
 			address = client->address_name;
-		if (unlikely(!sv2_strat_note_client(passthrough_id, address, client->server))) {
+			port = client->port;
+		}
+		if (port < 0 || port > 65535)
+			port = 0;
+		if (unlikely(!sv2_strat_note_client(passthrough_id, address, port, client->server))) {
 			LOGNOTICE("Passthrough %"PRId64" has maxsubclients SV2 clients, dropping client %"PRId64,
 				  client->id, (int64_t)(passthrough_id & 0xffffffffll));
 			dealloc(frame);
@@ -1047,7 +1058,7 @@ static bool parse_client_msg_sv2(cdata_t *cdata, client_instance_t *client, int 
 		if (client->sv2_jd)
 			sv2_jd_note_client(client->id, client->address_name, client->server);
 		else
-			sv2_strat_note_client(client->id, client->address_name, client->server);
+			sv2_strat_note_client(client->id, client->address_name, client->port, client->server);
 	}
 
 	for (i = 0; i < nframes; i++) {
@@ -1344,6 +1355,7 @@ reparse:
 			strip_reserved_keys(root, true);
 			yyjson_mut_obj_add_sint(doc, root, "client_id", client->id);
 			yyjson_mut_obj_add_str(doc, root, "address", client->address_name);
+			yyjson_mut_obj_add_int(doc, root, "port", client->port);
 		}
 		yyjson_mut_obj_add_sint(doc, root, "server", client->server);
 

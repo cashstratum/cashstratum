@@ -23,11 +23,14 @@ import (
 // much earlier submission leaking onto an unrelated one.
 const ReasonWindow = 30 * time.Second
 
+// Each format must open the message, right after the line's stamp: a client
+// string the pool quotes inside another message, such as a miner's user
+// agent, can hold the same words.
 var (
-	reBlockAccepted   = regexp.MustCompile(`BLOCK ACCEPTED!`)
-	reSolvedConfirmed = regexp.MustCompile(`(?:Solved and confirmed block (\d+) by (\S+)|Block (\d+) solved by (\S+) accepted on SV2/JD)`)
-	reBlockRejected   = regexp.MustCompile(`Submitted, but had block (\d+) rejected`)
-	reSubmitReturned  = regexp.MustCompile(`SUBMIT BLOCK RETURNED: (.+)`)
+	reBlockAccepted   = regexp.MustCompile(`^(?:\[[^\]]*\] )?BLOCK ACCEPTED!`)
+	reSolvedConfirmed = regexp.MustCompile(`^(?:\[[^\]]*\] )?(?:Solved and confirmed block (\d+) by (\S+)|Block (\d+) solved by (\S+) accepted on SV2/JD)`)
+	reBlockRejected   = regexp.MustCompile(`^(?:\[[^\]]*\] )?Submitted, but had block (\d+) rejected`)
+	reSubmitReturned  = regexp.MustCompile(`^(?:\[[^\]]*\] )?SUBMIT BLOCK RETURNED: (.+)`)
 )
 
 // Classifier turns ckpool.log lines into PoolBlockSubmittedEvent,

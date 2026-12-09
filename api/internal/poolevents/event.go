@@ -12,6 +12,8 @@ import (
 	"encoding/hex"
 	"os"
 	"time"
+
+	"cashstratumapi/internal/textsafe"
 )
 
 // NotifierVersion is the semver of the notifier build, sent as
@@ -119,16 +121,21 @@ type PoolBlockEvent struct {
 	Worker     *string `json:"worker"`
 }
 
-// NewPoolBlockEvent builds a §4.3 event. workername ships byte-identical to
-// what ckpool logged; username/worker are a split of it (see
-// SplitWorkerName).
+// NewPoolBlockEvent builds a §4.3 event. workername ships as ckpool logged
+// it, passed through textsafe.Clean like username/worker (a split of it, see
+// SplitWorkerName): miners choose worker names, and webhook consumers may
+// print them.
 func NewPoolBlockEvent(solveID string, height int64, workername, username string, worker *string) PoolBlockEvent {
+	if worker != nil {
+		w := textsafe.Clean(*worker)
+		worker = &w
+	}
 	return PoolBlockEvent{
 		Envelope:   NewEnvelope("pool.block"),
 		SolveID:    solveID,
 		Height:     height,
-		WorkerName: workername,
-		Username:   username,
+		WorkerName: textsafe.Clean(workername),
+		Username:   textsafe.Clean(username),
 		Worker:     worker,
 	}
 }
@@ -147,6 +154,10 @@ type PoolBlockRejectedEvent struct {
 // ckpool also logged a "SUBMIT BLOCK RETURNED: ..." line shortly before
 // this rejection (see ReasonWindow).
 func NewPoolBlockRejectedEvent(solveID string, height int64, reason *string) PoolBlockRejectedEvent {
+	if reason != nil {
+		r := textsafe.Clean(*reason)
+		reason = &r
+	}
 	return PoolBlockRejectedEvent{
 		Envelope: NewEnvelope("pool.block.rejected"),
 		SolveID:  solveID,

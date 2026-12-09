@@ -753,6 +753,19 @@ scenario_negatives() {
 	check "REQUIRES_VERSION_ROLLING is accepted with the default version_mask" \
 		"$(miner_said vr-default '^SetupConnection\.Success used_version=2 flags=0x00000000$')"
 
+	# A SetupConnection vendor carrying CR/LF cannot forge a log line: the
+	# daemon logs it with the control bytes replaced.
+	run_sv2_miner inject -m setup -o "127.0.0.1:$SV2_PORT" -k "$AUTHORITY_KEY" -T 30 \
+		-V $'cs-probe\n[2026-01-01 00:00:00.000] Solved and confirmed block 1 by forged.probe\r\n[2026-01-01 00:00:00.001] cr only\r'
+	check "control bytes in the SetupConnection vendor: the setup still succeeds" \
+		"$(miner_said inject '^SetupConnection\.Success ')"
+	check "control bytes in the SetupConnection vendor: logged with them replaced" \
+		"$(wait_for_log "$LOGDIR/$INSTANCE.log" 'vendor=cs-probe\?\[2026-01-01 00:00:00\.000\] Solved' 15 && echo true || echo false)"
+	check "control bytes in the SetupConnection vendor: the connect line names the source and quotes the vendor" \
+		"$(grep -Eq "\] SV2 client [0-9]+ connected from 127\.0\.0\.1:[1-9][0-9]* vendor 'cs-probe\?\[2026-01-01 00:00:00\.000\] Solved" "$LOGDIR/$INSTANCE.log" && echo true || echo false)"
+	check "control bytes in the SetupConnection vendor: no log line starts with the forged text" \
+		"$(grep -Eq '^\[2026-01-01 00:00:00\.00[01]\]' "$LOGDIR/$INSTANCE.log" && echo false || echo true)"
+
 	# ...and one with version_mask 0 refuses it, naming the flag.
 	saved_logdir="$LOGDIR"
 	write_daemon_conf fixed "$INSTANCE_FIXED" "$SV2_PORT_FIXED" "00000000"

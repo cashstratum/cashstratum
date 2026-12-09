@@ -7,6 +7,57 @@ says so rather than implying one.
 
 ---
 
+## 1.10.1 — 2026-12-09
+
+**The stratum server changed:** rebuild and restart the pool for this to take effect. Nothing in a
+conf needs to change.
+
+### Security
+
+- **Forged log lines.** A client could inject forged log lines (for example a fake "Solved and
+  confirmed block …") through control characters or an over-long user agent. Client-supplied
+  strings are now sanitised and length-capped, and log lines are no longer split.
+  - **Stored strings.** The V1 user agent (from `mining.subscribe`, and as a remote node passes
+    it on) and the SV2 `SetupConnection` vendor, hardware version, firmware and device id (on the
+    mining and the Job Declaration server) are kept as printable ASCII, every other byte replaced
+    by `?`, and cut to 128 bytes. The endpoint host is made printable too. The API and the share
+    log report the stored copy. Worker names holding a control character were already refused.
+  - **The logger.** Any control byte other than a tab left in a log message, from any source, is
+    replaced by `?` before the line is written.
+  - **One message, one line.** A message longer than 510 bytes used to be written as several
+    lines with the same stamp; it is now written whole. `cashtop` and `monitor.sh` take a line
+    longer than 510 bytes as complete, and still rejoin split lines in older logs.
+  - **Log readers.** The API's block notifier and `/find-block` now match a block line only when
+    it opens the message, after the stamp, not when the same words appear inside another message.
+    `/stats` does the same for every figure it reads from the log (hashrate, users, workers,
+    transactions, and the height when the node does not answer), so a user agent can no longer
+    set them.
+  - **Display and JSON.** The API and `cashtop` strip control and escape sequences from every
+    client-derived string (user agents, worker and user names, finders, reject reasons) read from
+    logs, share logs, user files or the pool, before `cashtop` draws it or the API returns it as
+    JSON or in a block webhook. Printable Unicode is kept.
+- **Connection log lines.** Each connection is logged once, as a NOTICE, with its source address
+  and port, so a client sending hostile strings can be traced:
+  `Client <id> subscribed from <ip>:<port> useragent '<user agent>'` and
+  `SV2 client <id> connected from <ip>:<port> vendor '<vendor>' firmware '<firmware>'`. An IPv6
+  address is written `[addr]:port`. The authorise line already named the address. See
+  [docs/security/log-injection.md](docs/security/log-injection.md).
+- **If you parse logs for found blocks, verify each height and hash on chain.** Anything that acts
+  on log lines (dashboards, notifiers, payout or round systems) must verify the block on chain
+  before acting. The new guide covers the tells of a forged line and a recipe to check old logs.
+- **Evidence.** A unit test covers the sanitiser, the 128-byte cap and the logger's filter over
+  every byte value. The V1 regtest gate sends a user agent and a worker name with embedded CR/LF
+  and a 600-byte padded user agent, and checks that no pool log line starts with the injected text
+  and that the API reports the user agent with no control byte. The SV2 gate does the same with a
+  `SetupConnection` vendor; the SV2 test miner gains `-V` to set it. An API test checks the block
+  notifier ignores block text quoted inside another message. The V1 gate also checks the subscribe
+  line's format and that a worker name of printf conversions (`%s%n%x%p`) is logged as plain text;
+  the SV2 gate checks the connect line. Go tests cover the control and escape stripping over every
+  byte value and on each API route and webhook that carries a client string.
+- **Proofs: 143 verified blocks**, unchanged.
+
+---
+
 ## 1.10.0 — 2026-12-09
 
 **The stratum server changed:** rebuild and restart the pool for this to take effect. The API and

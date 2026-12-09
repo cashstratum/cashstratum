@@ -1108,7 +1108,6 @@ func TestRaisedDefaultAndCustomRateLimit(t *testing.T) {
 	}
 }
 
-
 func TestFindBlockFoundResponseSurvivesTTLNotFoundDoesNot(t *testing.T) {
 	useIsolatedCoinbaseState(t)
 

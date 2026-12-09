@@ -2,9 +2,9 @@ AM_CPPFLAGS = -I$(top_srcdir)/src -I$(top_builddir)
 LDADD = $(top_builddir)/src/libckpool.a
 
 check_PROGRAMS = sha256 cashaddr addrclassify cbfinal cbscriptsig merklebranch nodecompat reject_stats \
-	password_diff v1_hostile base64 proxy_notify version_mask
+	password_diff v1_hostile base64 proxy_notify version_mask printable
 TESTS = sha256 cashaddr addrclassify cbfinal cbscriptsig merklebranch nodecompat reject_stats \
-	password_diff v1_hostile base64 proxy_notify version_mask
+	password_diff v1_hostile base64 proxy_notify version_mask printable
 
 # A config test (-T) refuses an unsafe existing socket directory, as a real
 # start does, and creates nothing.
@@ -12,6 +12,9 @@ dist_check_SCRIPTS = socket_dir.sh
 TESTS += socket_dir.sh
 
 sha256_SOURCES = sha256.c
+
+# Client strings stored or logged as text keep printable ASCII only.
+printable_SOURCES = printable.c
 base64_SOURCES = base64.c
 
 # version_mask config parsing: short hex, case, and rejection of bad input.

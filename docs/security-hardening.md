@@ -5,6 +5,8 @@ and an earlier comparison against other BCH pool forks against the current
 source. These changes ship in CashStratum 1.2.1; this document does not certify
 any running deployment.
 
+See also [Log injection: forged block lines](security/log-injection.md), fixed in 1.10.1.
+
 ## Findings and changes
 
 | Area | Finding | Result |

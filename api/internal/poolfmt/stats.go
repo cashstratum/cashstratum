@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"io"
 	"strings"
+
+	"cashstratumapi/internal/textsafe"
 )
 
 // RejectBuckets counts rejected shares by cause.
@@ -149,7 +151,7 @@ func optS(p *string) Opt[string] {
 	if p == nil {
 		return Opt[string]{}
 	}
-	return some(*p)
+	return some(textsafe.Clean(*p))
 }
 
 func (r *rawStats) reject() RejectStats {
@@ -208,7 +210,7 @@ func (r *rawStats) user() UserStats {
 func (r *rawStats) worker() WorkerStats {
 	var w WorkerStats
 	if r.WorkerName != nil {
-		w.Name = *r.WorkerName
+		w.Name = textsafe.Clean(*r.WorkerName)
 	}
 	w.Hashrate1m, _ = hr(r.H1m)
 	w.Hashrate5m, _ = hr(r.H5m)

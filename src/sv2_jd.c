@@ -2162,6 +2162,13 @@ static uint8_t *handle_setup(struct sv2_jd_client *c, const uint8_t *payload,
 	}
 	if (!sv2_decode_setup_connection(payload, len, &sc))
 		return NULL;
+	/* The client's strings are logged, and matched against the
+	 * useragent_diff table: keep them printable and capped */
+	sanitise_printable(sc.endpoint_host);
+	sanitise_client_str(sc.vendor);
+	sanitise_client_str(sc.hardware_version);
+	sanitise_client_str(sc.firmware);
+	sanitise_client_str(sc.device_id);
 	if (sc.protocol != SV2_PROTOCOL_JOB_DECLARATION) {
 		memset(&err, 0, sizeof(err));
 		snprintf(err.error_code, sizeof(err.error_code), "unsupported-protocol");

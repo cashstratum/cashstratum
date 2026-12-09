@@ -340,6 +340,7 @@ struct stratum_instance {
 	bool drop_recorded;
 
 	char address[INET6_ADDRSTRLEN];
+	int port; /* source port the connector saw, 0 when unknown */
 	bool node; /* Is this a mining node */
 	bool subscribed;
 	bool authorising; /* In progress, protected by instance_lock */
@@ -6453,8 +6454,10 @@ static yyjson_mut_doc *parse_subscribe(stratum_instance_t *client, const int64_t
 		const char *buf;
 
 		buf = yyjson_mut_get_str(yyjson_mut_arr_get(params_val, 0));
+		/* Stored printable and capped: it is logged, matched against
+		 * the useragent_diff table and returned by the API */
 		if (buf && strlen(buf))
-			client->useragent = strdup(buf);
+			client->useragent = strdup_client_str(buf);
 		else
 			client->useragent = ckzalloc(1); // Set to ""
 		if (arr_size > 1) {
@@ -6476,6 +6479,16 @@ static yyjson_mut_doc *parse_subscribe(stratum_instance_t *client, const int64_t
 		}
 	} else
 		client->useragent = ckzalloc(1);
+
+	/* One line per subscribe in a fixed format, so a connection can be
+	 * traced and matched: the user agent is printable and quoted */
+	{
+		char ipport[IPPORT_STRLEN];
+
+		format_ipport(ipport, sizeof(ipport), client->address, client->port);
+		LOGNOTICE("Client %"PRId64" subscribed from %s useragent '%s'",
+			  client->id, ipport, client->useragent);
+	}
 
 	/* Whitelist cgminer based clients to receive stratum messages */
 	if (strcasestr(client->useragent, "gminer"))
@@ -10617,6 +10630,7 @@ static void parse_remote_auth(sdata_t *sdata, yyjson_mut_val *val, stratum_insta
 	if (likely(!refused)) {
 		client->remote = true;
 		yyjson_mut_obj_strdup(&client->useragent, val, "useragent");
+		sanitise_client_str(client->useragent);
 		yyjson_mut_obj_strncpy(client->enonce1, val, "enonce1", sizeof(client->enonce1));
 		yyjson_mut_obj_strncpy(client->address, val, "address", sizeof(client->address));
 		/* This address is supplied by the remote server, not generated
@@ -11101,7 +11115,7 @@ static void srecv_process(smsg_t *msg)
 {
 	bool noid = false, dropped = false, refused = false;
 	char address[INET6_ADDRSTRLEN], *buf = NULL;
-	int dropped_reason = DR_OTHER;
+	int dropped_reason = DR_OTHER, port = 0;
 	subclient_refusal_t sref = {};
 	yyjson_mut_val *root, *val;
 	sdata_t *sdata = ckpool.sdata;
@@ -11173,6 +11187,16 @@ static void srecv_process(smsg_t *msg)
 	}
 	yyjson_mut_obj_clear(val);
 
+	/* Set by our own connector, never by the client */
+	val = yyjson_mut_obj_get(root, "port");
+	if (val && yyjson_mut_is_int(val)) {
+		int64_t p = yyjson_mut_get_sint(val);
+
+		if (p > 0 && p <= 65535)
+			port = (int)p;
+	}
+	yyjson_mut_obj_remove_key(root, "port");
+
 	val = yyjson_mut_obj_get(root, "server");
 	if (unlikely(!val)) {
 		buf = yyjson_mut_write(doc, 0, NULL);
@@ -11207,6 +11231,8 @@ static void srecv_process(smsg_t *msg)
 						 sizeof(address), &sref))) {
 			noid = true;
 			client = __stratum_add_instance(msg->client_id, address, server);
+			if (!client->port)
+				client->port = port;
 			/* May be an existing instance another receive thread
 			 * created for this id while we were adding ours */
 			if (unlikely(client->dropped))

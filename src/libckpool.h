@@ -230,23 +230,16 @@ static inline void flip_80(void *dest_p, const void *src_p)
 
 void logmsg(int loglevel, const char *fmt, ...);
 
-/* Truncates messages greater than DEFLOGBUFSIZ */
 #define DEFLOGBUFSIZ 512
 
+/* Each message is logged whole, as one line. Splitting a long message into
+ * several stamped lines would let a client string that reaches the start of
+ * a later piece read as a log line of its own; readers that rejoin split
+ * lines from older logs still take an unsplit one as complete. __siz is kept
+ * for the callers' sake. */
 #define LOGMSGSIZ(__siz, __lvl, __fmt, ...) do { \
-	char *BUF; \
-	int LEN, OFFSET = 0; \
-	ASPRINTF(&BUF, __fmt, ##__VA_ARGS__); \
-	LEN = strlen(BUF); \
-	while (LEN > 0) { \
-		char tmp42[__siz] = {}; \
-		int CPY = MIN(LEN, DEFLOGBUFSIZ - 2); \
-		memcpy(tmp42, BUF + OFFSET, CPY); \
-		logmsg(__lvl, "%s", tmp42);\
-		OFFSET += CPY; \
-		LEN -= CPY; \
-	} \
-	free(BUF); \
+	(void)(__siz); \
+	logmsg(__lvl, __fmt, ##__VA_ARGS__); \
 } while(0)
 
 #define LOGMSG(_lvl, _fmt, ...) \
@@ -633,6 +626,16 @@ void __bin2hex(void *vs, const void *vp, size_t len);
 void *bin2hex(const void *vp, size_t len);
 /* Shared SV1/SV2 identity rules; NULL means the worker name is valid. */
 const char *workername_error(const char *workername);
+/* Longest a client string such as a user agent is kept, in bytes */
+#define CLIENT_STR_MAX 128
+
+char *sanitise_printable(char *s);
+char *sanitise_client_str(char *s);
+char *strdup_client_str(const char *s);
+void sanitise_log_text(char *s);
+/* Longest string format_ipport() writes: "[" IPv6 "]:" port */
+#define IPPORT_STRLEN (INET6_ADDRSTRLEN + 8)
+void format_ipport(char *buf, size_t len, const char *address, int port);
 
 bool _validhex(const char *buf, const char *file, const char *func, const int line);
 #define validhex(buf) _validhex(buf, __FILE__, __func__, __LINE__)

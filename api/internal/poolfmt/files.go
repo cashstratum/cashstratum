@@ -55,6 +55,7 @@ func ParseSharelogLine(line string) (Share, error) {
 	if err := json.Unmarshal([]byte(line), &s); err != nil {
 		return Share{}, err
 	}
+	s.clean()
 	return s, nil
 }
 
@@ -219,6 +220,7 @@ func ParseSolveHeader(r io.Reader) (SolveHeader, error) {
 	if !got {
 		return SolveHeader{}, fmt.Errorf("poolfmt: no height in solve header")
 	}
+	h.clean()
 	return h, nil
 }
 
@@ -264,6 +266,7 @@ func ParseSolvesIndexIn(r io.Reader, loc *time.Location) ([]SolveIndexEntry, err
 		if len(f) > 6 {
 			e.ContextFile = f[6]
 		}
+		e.clean()
 		out = append(out, e)
 	}
 	return out, scanErr(sc)

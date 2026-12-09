@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"cashstratumapi/internal/textsafe"
 )
 
 // Style classifies a row for theming. Code carries the exact SGR parameters
@@ -257,8 +259,11 @@ func (e *Engine) process(line string, off int64, rows []Row) []Row {
 	return rows
 }
 
+// row builds a visible row. Log lines carry miner-chosen strings, so the
+// stamp and text are passed through textsafe.Clean.
 func (e *Engine) row(c ctx, st Style, code, text string) Row {
-	r := Row{Time: c.t, Offset: c.off, Stamp: c.hms, Style: st, Code: code, AddrColour: -1, Text: text}
+	r := Row{Time: c.t, Offset: c.off, Stamp: textsafe.Clean(c.hms), Style: st, Code: code, AddrColour: -1,
+		Text: textsafe.Clean(text)}
 	return r
 }
 

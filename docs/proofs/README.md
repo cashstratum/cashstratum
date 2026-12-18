@@ -16,10 +16,10 @@ every coinbase carries an EloPool or BlockSniper tag.
 | BlockSniper | 1 | 2026-09-01 → 2026-09-01 | 3.12542747 |
 | CashStratum v1.2.1 | 12 | 2026-10-06 → 2026-10-12 | 37.51657353 |
 
-## 62 additional blocks since this collection
+## 63 additional blocks since this collection
 
-**143 verified blocks in total.** [`recent-blocks.json`](recent-blocks.json) adds sixty-two more
-heights found by the reference deployment between **2026-10-12 and 2026-12-01** (972548 → 979777).
+**144 verified blocks in total.** [`recent-blocks.json`](recent-blocks.json) adds sixty-three more
+heights found by the reference deployment between **2026-10-12 and 2026-12-16** (972548 → 981990).
 They are kept in a separate file so the 81-block collection above stays unchanged.
 
 The first nine were found between **2026-10-12 and 2026-10-23**, all on CashStratum: two on the
@@ -28,20 +28,21 @@ lists 21 blocks for that miner. 12 are already in the collection above, which le
 has a redacted solve excerpt with SHA-256 checksums for the excerpt and its source, and a saved
 price snapshot.
 
-The fifty-three remaining heights (974043, and 974758 → 979777; 2026-10-22 → 2026-12-01) were recovered from the
+The fifty-four remaining heights (974043, and 974758 → 981990; 2026-10-22 → 2026-12-16) were recovered from the
 reference deployment's solve logs: one on the released **v1.2.5** build, seven on the released **v1.2.1** build, one on the released
-**v1.3.0** build, two on the released **v1.3.1** build, six on the released **v1.4.0** build, one on the released **v1.4.1** build, two on the released **v1.5.0** build, twenty on the released **v1.6.0** build, four on the released **v1.7.0** build, seven on the released **v1.8.0** build and two on the released **v1.9.0** build.
+**v1.3.0** build, two on the released **v1.3.1** build, six on the released **v1.4.0** build, one on the released **v1.4.1** build, two on the released **v1.5.0** build, twenty on the released **v1.6.0** build, four on the released **v1.7.0** build, seven on the released **v1.8.0** build, two on the released **v1.9.0** build and one on the released **v1.10.1** build.
 Each has a redacted
 solve excerpt with a SHA-256 checksum for the excerpt only: there is no sidecar or database-hash
 check for them. No saved BlockSniper price exists for them, so they have no saved historical
 valuation; their values use the documented historical fallback: the last completed, nonzero-volume Coinbase BCH/USD minute candle
 at or before the block-header timestamp.
 
-Every one of the sixty-two was checked the same way: mainchain header, coinbase, pool tag and gross
+Every one of the sixty-three was checked the same way: mainchain header, coinbase, pool tag and gross
 reward against the public BCH API.
 
 | Height | Block time (UTC) | Software | Gross BCH | Value |
 |---|---|---|---|---|
+| [981990](https://www.blockchain.com/explorer/blocks/bch/981990) | 2026-12-16T15:56:47Z | CashStratum v1.10.1 | 3.12503246 | $552.01 (fallback) |
 | [979777](https://www.blockchain.com/explorer/blocks/bch/979777) | 2026-12-01T09:45:56Z | CashStratum v1.9.0 | 3.12505760 | $676.98 (fallback) |
 | [978915](https://www.blockchain.com/explorer/blocks/bch/978915) | 2026-11-25T11:25:34Z | CashStratum v1.9.0 | 3.12500746 | $608.00 (fallback) |
 | [978761](https://www.blockchain.com/explorer/blocks/bch/978761) | 2026-11-24T13:38:08Z | CashStratum v1.8.0 | 3.12940034 | $619.03 (fallback) |
@@ -104,10 +105,10 @@ reward against the public BCH API.
 | [973557](https://www.blockchain.com/explorer/blocks/bch/973557) | 2026-10-19T13:08:25Z | CashStratum v1.2.5 | 3.12600389 | $875.81 |
 | [972557](https://www.blockchain.com/explorer/blocks/bch/972557) | 2026-10-12T11:46:11Z | CashStratum v1.2.1 | 3.12605355 | $879.27 |
 | [972548](https://www.blockchain.com/explorer/blocks/bch/972548) | 2026-10-12T10:32:12Z | CashStratum v1.2.1 | 3.12563354 | $883.43 |
-| **Total** | | | **193.85704994** | **$51,086.62** |
+| **Total** | | | **196.98208240** | **$51,638.63** |
 
 Values are gross of fees and splits: the saved price snapshot for the first nine, and the marked
-Coinbase fallback for the fifty-three solve-log blocks (its candle URL is kept in each record). Excerpts are
+Coinbase fallback for the fifty-four solve-log blocks (its candle URL is kept in each record). Excerpts are
 under `logs/<height>-context.log`. To re-check: `python3 verify-recent.py` (live chain) or
 `python3 verify-recent.py --offline` (checksums and arithmetic only).
 

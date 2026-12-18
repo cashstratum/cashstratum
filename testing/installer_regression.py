@@ -540,16 +540,19 @@ sleep() { :; }
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(config.read_text(), 'operator owned bytes\n')
 
-    def test_cashtop_is_built_inside_the_go_gate_and_linked_for_the_operator(self):
+    def test_cashtop_is_downloaded_pinned_verified_and_linked_for_the_operator(self):
         installer = (REPO/'install-cashstratum.sh').read_text()
         post = (REPO/'post-install.sh').read_text()
-        build = 'go build -ldflags="-s -w" -o "$API_DIR/cashtop" ./cmd/cashtop'
-        self.assertEqual(installer.count(build), 1)
-        # Built after the Go/openssl skip warning and inside the API build block,
-        # so a host without Go skips it exactly as it skips the API and notifier.
-        self.assertLess(installer.index('Go not installed - skipping Go components'), installer.index(build))
-        self.assertLess(installer.index('mkdir -p "$API_DIR"'), installer.index(build))
-        self.assertLess(installer.index(build), installer.index('Installation Complete'))
+        self.assertNotIn('cmd/cashtop', installer)
+        self.assertIn('CASHTOP_VERSION="${CASHTOP_VERSION:-2.0.0}"', installer)
+        self.assertIn('https://github.com/cashstratum/cashtop/releases/download/v${CASHTOP_VERSION}', installer)
+        self.assertIn('asset="cashtop_${CASHTOP_VERSION}_${os}_${arch}.tar.gz"', installer)
+        # Checksum is verified before extraction, and the binary lands where post-install links it.
+        self.assertLess(installer.index('sha256sum "$tmp/$asset"'), installer.index('tar -xzf "$tmp/$asset"'))
+        self.assertIn('install -m 0755 "$tmp/cashtop" "$API_DIR/cashtop"', installer)
+        self.assertIn('cashtop download failed - continuing without it', installer)
+        self.assertLess(installer.index('install_cashtop; then'), installer.index('Installation Complete'))
+        self.assertNotIn('cashtop-index.service', installer)
         # post-install.sh only links the existing binary; it never builds or runs a unit.
         self.assertIn('if [ -x "$API_DIR/cashtop" ]; then', post)
         self.assertIn('USER_CASHTOP="/home/$ACTUAL_USER/cashtop"', post)

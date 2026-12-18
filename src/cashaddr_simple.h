@@ -45,6 +45,14 @@
 bool cashaddr_decode_checked(const char *addr, const char *expected_prefix,
 			     uint8_t *hash, size_t *hash_len, bool *is_p2sh);
 
+/* cashaddr_decode_checked(), also reporting through *unsupported (may be
+ * NULL) whether the address was refused only because its type/size pair is
+ * not one of the three accepted. The checksum, prefix and case were valid
+ * in that case. False for every other failure. */
+bool cashaddr_decode_checked_ex(const char *addr, const char *expected_prefix,
+				uint8_t *hash, size_t *hash_len, bool *is_p2sh,
+				bool *unsupported);
+
 /* cashaddr_decode_checked() against the mainnet "bitcoincash" prefix. */
 bool cashaddr_decode_simple(const char *addr, uint8_t *hash, size_t *hash_len,
 			    bool *is_p2sh);

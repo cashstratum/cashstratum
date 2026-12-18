@@ -133,25 +133,7 @@ func (ix *Index) load() (gen int, err error) {
 		return 0, fmt.Errorf("version change (schema %d parser %d)", sn.Schema, sn.Parser)
 	}
 	st := sn.State
-	if st.Blocks == nil {
-		st.Blocks = map[int64]*Block{}
-	}
-	if st.Workers == nil {
-		st.Workers = map[string]*Worker{}
-	}
-	if st.Work.Sums == nil {
-		st.Work.Sums = map[string]float64{}
-	}
-	st.Round.fill()
-	if st.BestSeries == nil {
-		st.BestSeries = map[int64]float64{}
-	}
-	if st.LastLuck == nil {
-		st.LastLuck = map[string]float64{}
-	}
-	if st.Work.Files == nil {
-		st.Work.Files = map[string]int64{}
-	}
+	fillState(st)
 	ix.st = st
 	jr, err := os.ReadFile(filepath.Join(ix.dir, journalName))
 	if err != nil {
@@ -171,6 +153,29 @@ func (ix *Index) load() (gen int, err error) {
 		}
 	}
 	return sn.Gen, nil
+}
+
+// fillState replaces nil maps, as left by a decoded snapshot.
+func fillState(st *State) {
+	if st.Blocks == nil {
+		st.Blocks = map[int64]*Block{}
+	}
+	if st.Workers == nil {
+		st.Workers = map[string]*Worker{}
+	}
+	if st.Work.Sums == nil {
+		st.Work.Sums = map[string]float64{}
+	}
+	st.Round.fill()
+	if st.BestSeries == nil {
+		st.BestSeries = map[int64]float64{}
+	}
+	if st.LastLuck == nil {
+		st.LastLuck = map[string]float64{}
+	}
+	if st.Work.Files == nil {
+		st.Work.Files = map[string]int64{}
+	}
 }
 
 // replay applies the journal's committed batches. clean reports whether the
@@ -272,7 +277,7 @@ func applySeries(s []Point, d *seriesDelta) []Point {
 // flush appends the pending changes and the cursor to the journal, and
 // compacts into a fresh snapshot once the journal is large.
 func (ix *Index) flush() error {
-	if ix.dir == "" {
+	if ix.dir == "" || ix.reader {
 		ix.dirty = newDirty(ix.st)
 		return nil
 	}

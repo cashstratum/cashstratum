@@ -19,6 +19,12 @@
  *             min_extranonce_size, and print the answer.
  *   garbage   as extended, then once the channel is open send bytes that are
  *             no Noise frame, and wait for the daemon to close the connection.
+ *   tlv       as extended, after RequestExtensions([0x0002]) with -e, then once
+ *             the channel is open send one SubmitSharesExtended for a job that
+ *             doesn't exist with a user_identity TLV holding -w, and print the
+ *             answer. A TLV the daemon read and refused is rejected as
+ *             invalid-user-identity; one it ignored, or accepted, leaves the
+ *             share to fail on its job, as invalid-job-id.
  *   bench     hash locally for a few seconds and print the rate.
  *
  * Every message it receives is printed on stdout, one line each, for the
@@ -246,19 +252,25 @@ static bool handshake(const char *authority_b58)
 	return true;
 }
 
-static bool send_msg(uint8_t msg_type, bool channel_msg, const uint8_t *pay, size_t paylen)
+static bool send_msg_ext(uint16_t ext, uint8_t msg_type, bool channel_msg, const uint8_t *pay,
+			 size_t paylen)
 {
 	uint8_t *frame = NULL, *ct = NULL;
 	size_t flen = 0, ctlen = 0;
 	bool ret = false;
 
-	if (sv2_build_frame(channel_msg ? SV2_CHANNEL_MSG_BIT : 0, msg_type, pay,
+	if (sv2_build_frame(ext | (channel_msg ? SV2_CHANNEL_MSG_BIT : 0), msg_type, pay,
 			    (uint32_t)paylen, &frame, &flen) &&
 	    sv2_noise_encrypt_frame(noise, frame, flen, &ct, &ctlen))
 		ret = write_all(ct, ctlen);
 	free(frame);
 	free(ct);
 	return ret;
+}
+
+static bool send_msg(uint8_t msg_type, bool channel_msg, const uint8_t *pay, size_t paylen)
+{
+	return send_msg_ext(0, msg_type, channel_msg, pay, paylen);
 }
 
 /* One decrypted frame, waiting up to timeout_ms. 1 got one, 0 timeout, -1 gone. */
@@ -361,6 +373,49 @@ static bool send_submit(uint32_t channel_id, uint32_t seq, const struct solution
 	sv2_write_u32(&p, s->ntime);
 	sv2_write_u32(&p, s->version);
 	return send_msg(SV2_MSG_SUBMIT_SHARES_STANDARD, true, buf, p - buf);
+}
+
+/* RequestExtensions asking for worker-specific hashrate tracking (0x0002) */
+static bool send_request_worker_names(void)
+{
+	struct sv2_request_extensions req;
+	uint8_t buf[16];
+	size_t len = 0;
+
+	memset(&req, 0, sizeof(req));
+	req.request_id = 3;
+	req.count = 1;
+	req.extensions[0] = SV2_EXT_WORKER_HASHRATE;
+	return sv2_encode_request_extensions(buf, sizeof(buf), &len, &req) &&
+	       send_msg_ext(SV2_EXT_NEGOTIATION, SV2_MSG_REQUEST_EXTENSIONS, false, buf, len);
+}
+
+/* A SubmitSharesExtended for a job that doesn't exist, with an extranonce of
+ * the channel's size, then a user_identity TLV holding name as given, however
+ * long; type and length little endian */
+static bool send_tlv_submit(uint32_t channel_id, uint16_t extranonce_size, const char *name)
+{
+	uint8_t buf[600], *p = buf, en[32];
+	size_t nlen = strlen(name);
+
+	if (extranonce_size > sizeof(en) || nlen > 255)
+		return false;
+	memset(en, 0, sizeof(en));
+	sv2_write_u32(&p, channel_id);
+	sv2_write_u32(&p, 0);			/* sequence_number */
+	sv2_write_u32(&p, 0xfffffff0);		/* job_id */
+	sv2_write_u32(&p, 0);			/* nonce */
+	sv2_write_u32(&p, (uint32_t)time(NULL));
+	sv2_write_u32(&p, 0x20000000);
+	sv2_write_b0_32(&p, en, (uint8_t)extranonce_size);
+	*p++ = SV2_EXT_WORKER_HASHRATE & 0xff;
+	*p++ = SV2_EXT_WORKER_HASHRATE >> 8;
+	*p++ = SV2_TLV_USER_IDENTITY;
+	*p++ = nlen & 0xff;
+	*p++ = nlen >> 8;
+	memcpy(p, name, nlen);
+	p += nlen;
+	return send_msg(SV2_MSG_SUBMIT_SHARES_EXTENDED, true, buf, p - buf);
 }
 
 /* Hash, read as a little endian 256 bit number, at or below target */
@@ -611,11 +666,13 @@ static bool decode_open_standard_success(const uint8_t *pay, uint32_t len,
 	       sv2_read_u32(&p, end, &o->group_channel_id) && p == end;
 }
 
-enum mode { MODE_MINE, MODE_SETUP, MODE_EXTENDED, MODE_GARBAGE, MODE_BENCH };
+enum mode { MODE_MINE, MODE_SETUP, MODE_EXTENDED, MODE_GARBAGE, MODE_BENCH, MODE_TLV };
 
 struct state {
 	enum mode mode;
 	bool sent_garbage;
+	bool sent_tlv;
+	const char *tlv_name;
 	uint32_t channel_id;
 	bool open;
 	int accepted;
@@ -637,6 +694,39 @@ static void handle(struct state *st, const uint8_t *frame, size_t flen)
 		return;
 	}
 	fr.payload = frame + SV2_FRAME_HEADER_LEN;
+	/* Extension 0x0001 reuses message types 0x00-0x02 */
+	if ((fr.extension_type & SV2_EXTENSION_MASK) == SV2_EXT_NEGOTIATION) {
+		struct sv2_request_extensions_success ok;
+		struct sv2_request_extensions_error err;
+		unsigned int i;
+
+		if (fr.msg_type == SV2_MSG_REQUEST_EXTENSIONS_SUCCESS &&
+		    sv2_decode_request_extensions_success(fr.payload, fr.msg_length, &ok)) {
+			char list[128] = "";
+
+			for (i = 0; i < ok.count && strlen(list) < sizeof(list) - 8; i++)
+				snprintf(list + strlen(list), sizeof(list) - strlen(list), "%s%u",
+					 i ? "," : "", ok.extensions[i]);
+			out("RequestExtensions.Success request_id=%u supported=[%s]",
+			    ok.request_id, list);
+			return;
+		}
+		if (fr.msg_type == SV2_MSG_REQUEST_EXTENSIONS_ERROR &&
+		    sv2_decode_request_extensions_error(fr.payload, fr.msg_length, &err)) {
+			char list[128] = "";
+
+			for (i = 0; i < err.unsupported_count && strlen(list) < sizeof(list) - 8; i++)
+				snprintf(list + strlen(list), sizeof(list) - strlen(list), "%s%u",
+					 i ? "," : "", err.unsupported[i]);
+			out("RequestExtensions.Error request_id=%u unsupported=[%s]",
+			    err.request_id, list);
+			return;
+		}
+		out("undecodable extension 0x0001 message type 0x%02x length %u",
+		    fr.msg_type, fr.msg_length);
+		st->failed = st->done = true;
+		return;
+	}
 	switch (fr.msg_type) {
 	case SV2_MSG_SETUP_CONNECTION_SUCCESS: {
 		struct sv2_setup_connection_success m;
@@ -691,6 +781,13 @@ static void handle(struct state *st, const uint8_t *frame, size_t flen)
 			out("sending %zu bytes that are not a Noise frame", sizeof(junk));
 			st->sent_garbage = true;
 			if (!write_all(junk, sizeof(junk)))
+				st->failed = st->done = true;
+		}
+		if (st->mode == MODE_TLV && !st->sent_tlv) {
+			out("sending SubmitSharesExtended with a %zu byte user_identity TLV",
+			    strlen(st->tlv_name));
+			st->sent_tlv = true;
+			if (!send_tlv_submit(m.channel_id, m.extranonce_size, st->tlv_name))
 				st->failed = st->done = true;
 		}
 		return;
@@ -766,7 +863,7 @@ static void handle(struct state *st, const uint8_t *frame, size_t flen)
 		    m.last_sequence_number, m.new_submits_accepted_count,
 		    (unsigned long long)m.new_shares_sum);
 		st->accepted += m.new_submits_accepted_count;
-		if (st->accepted >= st->want_shares)
+		if (st->accepted >= st->want_shares || st->mode == MODE_TLV)
 			st->done = true;
 		return;
 	}
@@ -777,6 +874,8 @@ static void handle(struct state *st, const uint8_t *frame, size_t flen)
 			break;
 		out("SubmitShares.Error channel_id=%u sequence_number=%u code=%s",
 		    m.channel_id, m.sequence_number, m.error_code);
+		if (st->mode == MODE_TLV)
+			st->done = true;
 		return;
 	}
 	default:
@@ -817,10 +916,10 @@ static void usage(void)
 {
 	fprintf(stderr,
 		"usage: sv2_miner -o host:port -k authority_pubkey [-u user_identity]\n"
-		"                 [-m mine|setup|extended|garbage|bench] [-f setup_flags]\n"
+		"                 [-m mine|setup|extended|garbage|bench|tlv] [-f setup_flags]\n"
 		"                 [-x min_extranonce_size] [-r nominal_hashrate]\n"
 		"                 [-n shares] [-t threads] [-T timeout_seconds]\n"
-		"                 [-V setup_vendor]\n");
+		"                 [-e] [-w tlv_user_identity] [-V setup_vendor]\n");
 }
 
 int main(int argc, char **argv)
@@ -832,11 +931,13 @@ int main(int argc, char **argv)
 	uint32_t flags = 0, seq = 0;
 	float hashrate = 1e6f;
 	int min_en = 0, nthreads = 0, timeout = 600, opt, i;
+	bool want_worker_names = false;
 	double deadline, last_rate;
 
 	memset(&st, 0, sizeof(st));
 	st.want_shares = 1;
-	while ((opt = getopt(argc, argv, "o:k:u:m:f:x:r:n:t:T:V:")) != -1) {
+	st.tlv_name = "probe";
+	while ((opt = getopt(argc, argv, "o:k:u:m:f:x:r:n:t:T:ew:V:")) != -1) {
 		switch (opt) {
 		case 'o': url = optarg; break;
 		case 'k': authority = optarg; break;
@@ -852,6 +953,8 @@ int main(int argc, char **argv)
 				st.mode = MODE_GARBAGE;
 			else if (!strcmp(optarg, "bench"))
 				st.mode = MODE_BENCH;
+			else if (!strcmp(optarg, "tlv"))
+				st.mode = MODE_TLV;
 			else {
 				usage();
 				return 2;
@@ -863,6 +966,8 @@ int main(int argc, char **argv)
 		case 'n': st.want_shares = atoi(optarg); break;
 		case 't': nthreads = atoi(optarg); break;
 		case 'T': timeout = atoi(optarg); break;
+		case 'e': want_worker_names = true; break;
+		case 'w': st.tlv_name = optarg; break;
 		case 'V': setup_vendor = optarg; break;
 		default:
 			usage();
@@ -899,7 +1004,9 @@ int main(int argc, char **argv)
 		return 2;
 	if (!send_setup(flags))
 		return 2;
-	if ((st.mode == MODE_EXTENDED || st.mode == MODE_GARBAGE) &&
+	if (want_worker_names && !send_request_worker_names())
+		return 2;
+	if ((st.mode == MODE_EXTENDED || st.mode == MODE_GARBAGE || st.mode == MODE_TLV) &&
 	    !send_open_extended(user, hashrate, (uint16_t)min_en))
 		return 2;
 	if (st.mode == MODE_MINE) {

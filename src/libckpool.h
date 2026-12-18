@@ -643,6 +643,8 @@ bool _validhex(const char *buf, const char *file, const char *func, const int li
  * prefix. Odd lengths are fine ("0", "e000"). Returns false and leaves *out
  * untouched on anything else. */
 bool parse_version_mask(const char *str, uint32_t *out);
+bool conf_key_is_secret(const char *key);
+bool cmd_carries_secret(const char *buf);
 bool _hex2bin(void *p, const void *vhexstr, size_t len, const char *file, const char *func, const int line);
 #define hex2bin(p, vhexstr, len) _hex2bin(p, vhexstr, len, __FILE__, __func__, __LINE__)
 char *http_base64(const char *src);
@@ -686,6 +688,12 @@ bch_addr_type_t bch_classify_address(const char *addr, const char *cashaddr_pref
  * or a bare string exactly as long as a supported bare cashaddr (42 or 61
  * characters). Says nothing about whether it decodes. */
 bool bch_addr_is_cashaddr_shaped(const char *addr);
+
+/* True if addr is a cashaddr whose checksum and network prefix are valid but
+ * whose type/size pair cannot be paid (for example a 32-byte P2PKH), so
+ * bch_classify_address() refuses it. False for every address that classifies
+ * and for everything that fails to decode (bad checksum, wrong network). */
+bool bch_addr_unsupported_type(const char *addr, const char *cashaddr_prefix);
 
 /* Classify addr and write its P2PKH/P2SH/P2SH32 output script to out (must
  * hold at least BCH_ADDR_SCRIPT_MAX bytes). Returns the script length, or 0

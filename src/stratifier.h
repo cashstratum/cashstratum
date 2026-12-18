@@ -42,6 +42,8 @@ struct genwork {
 	uint32_t version;
 	uint32_t curtime;
 	uint32_t mintime;	/* candidate minimum: previous block MTP + 1 */
+	uint32_t maxtime;	/* node's latest acceptable time, 0 if not stated */
+	bool time_fixed;	/* node lists no "time" in "mutable": no ntime roll */
 	char prevhash[68];
 	char ntime[12];
 	uint32_t ntime32;

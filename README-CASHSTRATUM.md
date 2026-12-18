@@ -1194,9 +1194,14 @@ The `User` object additionally carries `shares` (lifetime accepted share difficu
 > wants, and it is why they cannot be reconstructed later from `/user-file`, which only ever
 > reports *now*.
 
-> **Fetch promptly and persist.** `/find-block` greps the **live** `cashstratum.log`; it is not a
-> block database. CashStratum ships no log rotation, so how far back a height stays resolvable is
-> just how long that file has been growing. The durable pattern is: react to the block, call
+> **Fetch promptly and persist.** `/find-block` greps the live `cashstratum.log` first and then
+> the rotated files beside it (`cashstratum.log.YYYYMMDD`, optionally `.N` or `.gz`), newest to
+> oldest; it is not a block database. The daemon reopens its log by path every 60 seconds, so
+> rename-based rotation is safe (never `copytruncate`). The recommended naming is
+> `cashstratum.log.YYYYMMDD`, gzipped afterwards, which `clean-old-blocks.sh` indexes and prunes
+> through `ROTATED_LOG_DAYS`. The standalone cashtop tool
+> (github.com/cashstratum/cashtop) can perform this rotation, opt-in. How far back a height
+> stays resolvable is how long rotated logs are kept. The durable pattern is: react to the block, call
 > `/find-block` once, store the parsed row in your own database. Found responses are cached
 > in-process forever, so re-asking for the same height is free.
 

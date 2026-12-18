@@ -116,6 +116,49 @@ out:
  * the template request outright, so the rules array is omitted entirely. */
 static const char *gbt_req = "{\"id\": 0, \"method\": \"getblocktemplate\", \"params\": [{\"capabilities\": [\"workid\", \"coinbase/append\"]}]}\n";
 
+/* The node's own limits on the block time, both optional (BIP 23): "maxtime"
+ * is the latest timestamp it will accept, and a "mutable" list without "time"
+ * means it accepts no ntime rolled forward from curtime. "mutable" is only
+ * advisory, and nodes that state no maxtime have always been mined with the
+ * fixed roll whatever they list, so it is honoured only alongside a maxtime.
+ * A node that sends no usable maxtime leaves the pool's fixed ntime roll in
+ * force (maxtime 0, time not fixed). */
+static void gbt_time_limits(yyjson_val *res_val, uint32_t *maxtime, bool *time_fixed)
+{
+	/* Warn once per run of invalid maxtimes, not on every template */
+	static bool warned_invalid;
+	yyjson_val *val = yyjson_obj_get(res_val, "maxtime");
+	yyjson_val *item;
+	size_t idx, max;
+	bool invalid = false;
+
+	*maxtime = 0;
+	*time_fixed = false;
+	if (val) {
+		if (yyjson_is_uint(val) && yyjson_get_uint(val) > 0 &&
+		    yyjson_get_uint(val) <= UINT32_MAX)
+			*maxtime = (uint32_t)yyjson_get_uint(val);
+		else
+			invalid = true;
+	}
+	if (invalid && !__atomic_exchange_n(&warned_invalid, true, __ATOMIC_RELAXED))
+		LOGWARNING("Ignoring invalid maxtime in gbt, using the fixed ntime roll");
+	else if (!invalid)
+		__atomic_store_n(&warned_invalid, false, __ATOMIC_RELAXED);
+	val = yyjson_obj_get(res_val, "mutable");
+	if (!*maxtime || !yyjson_is_arr(val))
+		return;
+	yyjson_arr_foreach(val, idx, max, item) {
+		const char *str = yyjson_get_str(item);
+
+		/* "time/increment" also allows rolling forward; a list with
+		 * only "time/decrement" does not. */
+		if (str && (!strcmp(str, "time") || !strcmp(str, "time/increment")))
+			return;
+	}
+	*time_fixed = true;
+}
+
 /* Request getblocktemplate from bitcoind already connected with a connsock_t
  * and then summarise the information to the most efficient set of data
  * required to assemble a mining template, storing it in a gbtbase_t structure */
@@ -232,6 +275,7 @@ bool gen_gbtbase(connsock_t *cs, gbtbase_t *gbt)
 
 	gbt->curtime = curtime;
 	gbt->mintime = yyjson_get_uint(yyjson_obj_get(res_val, "mintime"));
+	gbt_time_limits(res_val, &gbt->maxtime, &gbt->time_fixed);
 
 	snprintf(gbt->ntime, 9, "%08x", curtime);
 	yyjson_mut_obj_add_str(mut_doc, mut_root, "ntime", gbt->ntime);

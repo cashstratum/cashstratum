@@ -33,7 +33,9 @@
 #     "Failed over" line, which the plan's Acceptance section separately
 #     requires and which genuinely does land in the log.
 #
-# Usage: ./testing/regtest-e2e.sh
+# Usage: ./testing/regtest-e2e.sh [--daemonise-only]
+#   --daemonise-only runs only scenario 25 (the -D start), which needs no
+#   bitcoind, minerd or python3.
 # Exit code: 0 if every assertion passed, 1 if any FAILed, 2 on missing
 # prerequisites (nothing was started).
 
@@ -96,6 +98,14 @@ PROP_FEE_PCT=50
 # once in solo mode (-B) and once in pool mode. <= 4000 like the others.
 P2SH32_SOLO_PORT=3339
 P2SH32_POOLMODE_PORT=3340
+# Scenario 25: a daemonised (-D) start. It needs no bitcoind, so it also runs
+# on its own with --daemonise-only. <= 4000 like the others.
+DAEMONISE_PORT=3352
+# Scenario 24: a pool behind a JSON-RPC proxy that adds a node "maxtime" to
+# getblocktemplate. Stratum <= 4000 like the others; the proxy listens beside
+# the regtest RPC port, outside the ephemeral range.
+MAXTIME_STRATUM_PORT=3341
+MAXTIME_PROXY_PORT=18545
 WALLET_NAME="e2e"
 RPC_USER="e2euser"
 RPC_PASS="e2epass"
@@ -106,6 +116,10 @@ DAEMON_PID=""
 DIFFPOOL_PID=""
 PROP_PID=""
 P2SH32_PID=""
+DAEMONISE_PID=""
+DAEMONISE_ONLY=0
+MAXTIME_PID=""
+MAXTIME_PROXY_PID=""
 MINERD_PIDS=()
 SCENARIO8_ADDR_A=""
 
@@ -170,6 +184,14 @@ cleanup() {
 		kill "$P2SH32_PID" >/dev/null 2>&1 || true
 		wait "$P2SH32_PID" 2>/dev/null || true
 	fi
+	stop_daemonised
+	local maxtime_pid
+	for maxtime_pid in "$MAXTIME_PID" "$MAXTIME_PROXY_PID"; do
+		if [[ -n "$maxtime_pid" ]] && kill -0 "$maxtime_pid" >/dev/null 2>&1; then
+			kill "$maxtime_pid" >/dev/null 2>&1 || true
+			wait "$maxtime_pid" 2>/dev/null || true
+		fi
+	done
 	if [[ -n "$BITCOIND_PID" ]] && kill -0 "$BITCOIND_PID" >/dev/null 2>&1; then
 		bch_cli stop >/dev/null 2>&1 || kill "$BITCOIND_PID" >/dev/null 2>&1 || true
 		wait "$BITCOIND_PID" 2>/dev/null || true
@@ -211,13 +233,15 @@ wait_for_tcp() {
 prereq_check() {
 	local missing=()
 
-	command -v bitcoind >/dev/null 2>&1 || missing+=("bitcoind (BCHN) not found in PATH")
-	command -v bitcoin-cli >/dev/null 2>&1 || missing+=("bitcoin-cli (BCHN) not found in PATH")
 	command -v jq >/dev/null 2>&1 || missing+=("jq not found in PATH")
-	command -v python3 >/dev/null 2>&1 || missing+=("python3 not found in PATH -- needed by testing/stratum_diffprobe.py (scenarios 11-14)")
 	[[ -x "$CKPOOL_BIN" ]] || missing+=("$CKPOOL_BIN not built -- run make in $REPO_ROOT first")
-	[[ -x "$CKPMSG_BIN" ]] || missing+=("$CKPMSG_BIN not built -- run make in $REPO_ROOT first")
-	[[ -x "$MINERD_BIN" ]] || missing+=("$MINERD_BIN missing or not executable")
+	if [[ $DAEMONISE_ONLY -eq 0 ]]; then
+		command -v bitcoind >/dev/null 2>&1 || missing+=("bitcoind (BCHN) not found in PATH")
+		command -v bitcoin-cli >/dev/null 2>&1 || missing+=("bitcoin-cli (BCHN) not found in PATH")
+		command -v python3 >/dev/null 2>&1 || missing+=("python3 not found in PATH -- needed by testing/stratum_diffprobe.py (scenarios 11-14)")
+		[[ -x "$CKPMSG_BIN" ]] || missing+=("$CKPMSG_BIN not built -- run make in $REPO_ROOT first")
+		[[ -x "$MINERD_BIN" ]] || missing+=("$MINERD_BIN missing or not executable")
+	fi
 
 	if [[ "$(uname -s)" != "Linux" ]]; then
 		missing+=("this host is $(uname -s), not Linux -- CashStratum needs epoll(7) and testing/minerd is a Linux ELF binary; this script can only run on the Ubuntu pool server")
@@ -386,6 +410,13 @@ start_ckpool() {
 		exit 2
 	fi
 	log "CashStratum stratum listening on 127.0.0.1:$STRATUM_PORT"
+
+	# At -l 7 the config parser logs every entry. The node RPC password must
+	# be masked there, and the masked line must be present so this cannot pass
+	# by the entry going unlogged.
+	check "log level 7 config dump masks the node RPC password" \
+		"$(grep -qF 'Json found entry pass: <redacted>' "$WORKDIR/ckpool.stdout.log" \
+			&& ! grep -qF "$RPC_PASS" "$WORKDIR/ckpool.stdout.log" && echo true || echo false)"
 }
 
 # ---------------------------------------------------------------------------
@@ -1308,8 +1339,10 @@ scenario_22_p2sh32_payout() {
 	local p2pkh32 response
 	read -r _ p2pkh32 < <(python3 -I "$SCRIPT_DIR/p2sh32_addr.py" bchreg 51 03)
 	response=$(stratum_probe "${p2pkh32#*:}.w1" "x")
-	check "scenario22: a bare 32-byte P2PKH gets the explicit invalid-address error" \
-		"$(printf '%s' "$response" | grep -qi "Invalid BCH address" && echo true || echo false)"
+	check "scenario22: a bare 32-byte P2PKH is told its address type is unsupported" \
+		"$(printf '%s' "$response" | grep -qi "Unsupported CashAddr type" && echo true || echo false)"
+	check "scenario22: a bare 32-byte P2PKH is not told its checksum or network is wrong" \
+		"$(printf '%s' "$response" | grep -qi "bad checksum" && echo false || echo true)"
 	check "scenario22: no mining.notify (work) was served to the 32-byte P2PKH" \
 		"$(printf '%s' "$response" | grep -q '"method"[[:space:]]*:[[:space:]]*"mining.notify"' && echo false || echo true)"
 }
@@ -2167,6 +2200,211 @@ scenario_21_poolfee_fail_closed() {
 }
 
 # ---------------------------------------------------------------------------
+# Scenario 24: the node's maxtime, or a 600 s fallback, caps share ntime.
+#
+# A node states the latest block time it will accept as getblocktemplate
+# "maxtime"; a block stamped later is rejected as time-too-new and the reward
+# is lost. With no maxtime, the pool caps the roll at 600 s past the template
+# time. BCHN 29.2.0 sends no maxtime, so the probe first checks that fallback
+# on the difficulty-policy pool: job ntime + 601 is rejected as "Ntime out of
+# range", job ntime + 600 is not. Then a pool reaches bitcoind through
+# testing/maxtime_regression.py's proxy, which adds a fixed maxtime 900 s ahead,
+# further out than the fallback. The probe submits at maxtime + 1 (each
+# rejected as "Ntime out of range") and at maxtime (answered, and not an ntime
+# reject), so the node's limit is honoured past the fallback. The pool log must
+# show no block solve refused for its ntime. Runs last, with its own pool, so
+# nothing it does can touch the scenarios before it.
+# ---------------------------------------------------------------------------
+scenario_24_node_maxtime() {
+	log "=== Scenario 24: node maxtime or the 600 s fallback caps share ntime ==="
+	local conf="$WORKDIR/ckpool-mt.conf" sockdir="$WORKDIR/sock-mt/" logdir="$WORKDIR/logs-mt"
+	local out="$WORKDIR/maxtime.out" maxtime user rc=0 frc=0 line height_before height_after
+	mkdir -p "$sockdir"
+	user="$(bch_wallet getnewaddress "scenario24").w1"
+
+	# No maxtime from the node: the fixed 600 s roll past the job time
+	python3 "$SCRIPT_DIR/maxtime_regression.py" probe \
+		--port "$DIFFPOLICY_STRATUM_PORT" --user "$user" --roll 600 \
+		>"$out.fallback" 2>"$out.fallback.err" || frc=$?
+	cat "$out.fallback.err" >&2
+	while IFS= read -r line; do
+		case "$line" in
+			PASS:*) check "scenario24 fallback: ${line#PASS: }" true ;;
+			FAIL:*) check "scenario24 fallback: ${line#FAIL: }" false ;;
+			*) log "scenario24 fallback: $line" ;;
+		esac
+	done <"$out.fallback"
+	check "scenario24 fallback: maxtime_regression.py exited 0 (rc=$frc)" \
+		"$([[ "$frc" -eq 0 ]] && echo true || echo false)"
+
+	maxtime=$(( $(date +%s) + 900 ))
+	log "scenario24: node template time fields: $(bch_cli getblocktemplate 2>/dev/null |
+		jq -c '{curtime, mintime, maxtime, mutable}' 2>/dev/null)"
+
+	python3 "$SCRIPT_DIR/maxtime_regression.py" proxy \
+		--listen-port "$MAXTIME_PROXY_PORT" --rpc-port "$RPC_PORT" --maxtime "$maxtime" \
+		>"$WORKDIR/maxtime-proxy.log" 2>&1 &
+	MAXTIME_PROXY_PID=$!
+	if ! wait_for_tcp 127.0.0.1 "$MAXTIME_PROXY_PORT" 30; then
+		check "scenario24: maxtime proxy came up" "false"
+		return
+	fi
+
+	jq -n \
+		--arg url "127.0.0.1:$MAXTIME_PROXY_PORT" \
+		--arg auth "$RPC_USER" \
+		--arg pass "$RPC_PASS" \
+		--arg bchaddress "$POOL_ADDR" \
+		--arg pooladdress "$FEE_ADDR" \
+		--arg serverurl "127.0.0.1:$MAXTIME_STRATUM_PORT" \
+		--arg logdir "$logdir" \
+		--argjson poolfee "$POOLFEE_PCT" \
+		'{
+			btcd: [ { url: $url, auth: $auth, pass: $pass, notify: false } ],
+			bchaddress: $bchaddress,
+			pooladdress: $pooladdress,
+			poolfee: $poolfee,
+			btcsig: "/regtest-e2e-mt/",
+			blockpoll: 100,
+			donation: 0,
+			nonce1length: 4,
+			nonce2length: 8,
+			update_interval: 30,
+			serverurl: [ $serverurl ],
+			mindiff: 1,
+			startdiff: 1,
+			maxdiff: 0,
+			logdir: $logdir
+		}' >"$conf"
+	"$CKPOOL_BIN" -B -c "$conf" -s "$sockdir" -n e2e-mt -l 7 -L \
+		>"$WORKDIR/ckpool-mt.stdout.log" 2>&1 &
+	MAXTIME_PID=$!
+	if ! wait_for_tcp 127.0.0.1 "$MAXTIME_STRATUM_PORT" 60; then
+		check "scenario24: maxtime pool came up" "false"
+		return
+	fi
+
+	height_before=$(bch_cli getblockcount)
+	python3 "$SCRIPT_DIR/maxtime_regression.py" probe \
+		--port "$MAXTIME_STRATUM_PORT" --user "$user" --maxtime "$maxtime" \
+		>"$out" 2>"$out.err" || rc=$?
+	height_after=$(bch_cli getblockcount)
+	cat "$out.err" >&2
+	while IFS= read -r line; do
+		case "$line" in
+			PASS:*) check "scenario24: ${line#PASS: }" true ;;
+			FAIL:*) check "scenario24: ${line#FAIL: }" false ;;
+			*) log "scenario24: $line" ;;
+		esac
+	done <"$out"
+	check "scenario24: maxtime_regression.py exited 0 (rc=$rc)" \
+		"$([[ "$rc" -eq 0 ]] && echo true || echo false)"
+	check "scenario24: the pool's templates came through the proxy with maxtime $maxtime" \
+		"$(grep -q "^getblocktemplate curtime [0-9]* maxtime $maxtime\$" "$WORKDIR/maxtime-proxy.log" 2>/dev/null && echo true || echo false)"
+	log "scenario24: first proxied template: $(grep -m1 '^getblocktemplate' "$WORKDIR/maxtime-proxy.log" 2>/dev/null)"
+	# No found block is ever refused for its ntime here: every ntime
+	# submitted is inside the node's maxtime, or one second past it. The
+	# unhashed burst is below network difficulty, so nothing reaches the node
+	# and its height stays put (no miner runs in this scenario).
+	check "scenario24: the pool log exists and never refused a block solve for its ntime" \
+		"$([[ -s "$logdir/e2e-mt.log" ]] && ! grep -q "Not submitting block solve with out of range ntime" "$logdir/e2e-mt.log" && echo true || echo false)"
+	check "scenario24: node height unchanged across the over-limit burst ($height_before -> $height_after)" \
+		"$([[ -n "$height_before" && "$height_before" == "$height_after" ]] && echo true || echo false)"
+
+	kill "$MAXTIME_PID" >/dev/null 2>&1 || true
+	wait "$MAXTIME_PID" 2>/dev/null || true
+	MAXTIME_PID=""
+	kill "$MAXTIME_PROXY_PID" >/dev/null 2>&1 || true
+	wait "$MAXTIME_PROXY_PID" 2>/dev/null || true
+	MAXTIME_PROXY_PID=""
+}
+
+# ---------------------------------------------------------------------------
+# Scenario 25: a daemonised (-D) start keeps writing its log file.
+#
+# -D forks and the parent exits, so the log file is only written if the
+# logger runs in the process that keeps going. Its btcd points at a port
+# nothing listens on, so only that surviving process logs the connection
+# failures looked for here: lines written before the fork can't satisfy the
+# check. No bitcoind is needed.
+# ---------------------------------------------------------------------------
+stop_daemonised() {
+	local i
+
+	[[ -n "$DAEMONISE_PID" ]] || return 0
+	if kill -0 "$DAEMONISE_PID" >/dev/null 2>&1; then
+		kill "$DAEMONISE_PID" >/dev/null 2>&1 || true
+		# Not a child of this shell, so poll rather than wait
+		for i in $(seq 1 40); do
+			kill -0 "$DAEMONISE_PID" >/dev/null 2>&1 || break
+			sleep 0.25
+		done
+		kill -9 "$DAEMONISE_PID" >/dev/null 2>&1 || true
+	fi
+	DAEMONISE_PID=""
+}
+
+scenario_25_daemonise_keeps_logging() {
+	log "=== Scenario 25: a daemonised (-D) start writes its log file ==="
+	local dir="$WORKDIR/daemonise" sockdir logdir conf logfile pidfile
+	local i rc=0 lines=0 found=false
+
+	sockdir="$dir/sock/"
+	logdir="$dir/logs"
+	conf="$dir/ckpool.conf"
+	logfile="$logdir/e2e-daemon.log"
+	pidfile="${sockdir}main.pid"
+	mkdir -p "$sockdir"
+	chmod 0750 "$dir/sock"
+
+	jq -n \
+		--arg serverurl "127.0.0.1:$DAEMONISE_PORT" \
+		--arg logdir "$logdir" \
+		'{
+			btcd: [ { url: "127.0.0.1:1", auth: "user", pass: "pass", notify: false } ],
+			bchaddress: "bchreg:qpm2qsznhks23z7629mms6s4cwef74vcwvgpseywxy",
+			serverurl: [ $serverurl ],
+			mindiff: 1,
+			startdiff: 1,
+			logdir: $logdir
+		}' >"$conf"
+
+	"$CKPOOL_BIN" -B -D -c "$conf" -s "$sockdir" -n e2e-daemon -l 7 \
+		>"$dir/stdout.log" 2>&1 || rc=$?
+	check "scenario25: the -D start returns 0 to the shell (rc=$rc)" \
+		"$([[ $rc -eq 0 ]] && echo true || echo false)"
+
+	for i in $(seq 1 40); do
+		[[ -s "$pidfile" ]] && break
+		sleep 0.25
+	done
+	DAEMONISE_PID=$(cat "$pidfile" 2>/dev/null || true)
+	check "scenario25: the pid file names the running daemon (pid ${DAEMONISE_PID:-<none>})" \
+		"$([[ "$DAEMONISE_PID" =~ ^[0-9]+$ ]] && kill -0 "$DAEMONISE_PID" >/dev/null 2>&1 && echo true || echo false)"
+
+	for i in $(seq 1 60); do
+		if grep -qE "Failed to connect socket to 127\.0\.0\.1:1 |No bitcoinds active" "$logfile" 2>/dev/null; then
+			found=true
+			break
+		fi
+		sleep 0.5
+	done
+	[[ -f "$logfile" ]] && lines=$(wc -l <"$logfile")
+	check "scenario25: the daemonised process logs its btcd failures to $logfile ($((lines)) lines)" "$found"
+
+	stop_daemonised
+}
+
+summary() {
+	echo
+	echo "===================================================================="
+	printf '%d/%d assertions passed\n' "$((TESTS_RUN - TESTS_FAILED))" "$TESTS_RUN"
+	echo "===================================================================="
+
+	[[ $TESTS_FAILED -eq 0 ]]
+}
+
+# ---------------------------------------------------------------------------
 # wait_for_log_line FIXED_TEXT FILE -> true once FILE holds FIXED_TEXT (10 s)
 wait_for_log_line() {
 	local i
@@ -2239,9 +2477,21 @@ scenario_26_log_injection() {
 }
 
 main() {
+	if [[ "${1:-}" == "--daemonise-only" ]]; then
+		DAEMONISE_ONLY=1
+	elif [[ -n "${1:-}" ]]; then
+		echo "Usage: $0 [--daemonise-only]" >&2
+		exit 2
+	fi
 	prereq_check
 	WORKDIR=$(mktemp -d "${TMPDIR:-/tmp}/cashstratum-e2e.XXXXXX")
 	log "workdir: $WORKDIR"
+
+	if [[ $DAEMONISE_ONLY -eq 1 ]]; then
+		scenario_25_daemonise_keeps_logging
+		summary
+		return
+	fi
 
 	start_bitcoind
 	mature_chain_and_addresses
@@ -2265,6 +2515,7 @@ main() {
 	scenario_20_prop_fifty_percent_split
 	scenario_21_poolfee_fail_closed
 	scenario_23_p2sh32_pool_and_fee
+	scenario_25_daemonise_keeps_logging
 
 	write_diffpolicy_conf
 	start_diffpolicy_pool
@@ -2278,13 +2529,9 @@ main() {
 	scenario_17_pin_vs_suggest
 	scenario_18_password_diff_notices
 	scenario_19_second_authorize_keeps_pin
+	scenario_24_node_maxtime
 
-	echo
-	echo "===================================================================="
-	printf '%d/%d assertions passed\n' "$((TESTS_RUN - TESTS_FAILED))" "$TESTS_RUN"
-	echo "===================================================================="
-
-	[[ $TESTS_FAILED -eq 0 ]]
+	summary
 }
 
 main "$@"

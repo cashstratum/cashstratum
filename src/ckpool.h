@@ -55,6 +55,9 @@ struct ckmsgq {
 	ckmsg_t *msgs;
 	void (*func)(void *);
 	int64_t messages;
+	/* Messages taken off the list whose handler has not returned yet. Only
+	 * kept on the primary; raised under its lock as a message is taken. */
+	int inflight;
 	bool active;
 	ckmsgq_t *primary;
 };

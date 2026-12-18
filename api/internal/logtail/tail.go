@@ -22,6 +22,12 @@ import (
 // or truncation once it has caught up to EOF.
 const PollInterval = 100 * time.Millisecond
 
+// DefaultDrain is how long the previous file keeps being read after the
+// path's inode changes. The daemon reopens its log by path about every 60 s,
+// so after a rename it can keep appending to the old inode for that long;
+// switching at once would lose those lines.
+const DefaultDrain = 65 * time.Second
+
 // Tailer follows one log file and delivers each line, with its trailing
 // "\r\n" or "\n" stripped, to onLine. onLine runs on the tailer's own
 // goroutine, one line at a time, in file order.
@@ -33,6 +39,11 @@ type Tailer struct {
 	// rotation, truncation). Defaults to log.Printf when nil. Set it
 	// before calling Run.
 	Logf func(format string, args ...any)
+
+	// Drain is the minimum time the old file keeps being read after a
+	// rotation is noticed, and it must also have stopped growing before
+	// the tailer moves on. Zero means DefaultDrain. Set before Run.
+	Drain time.Duration
 
 	healthy atomic.Bool
 
@@ -85,7 +96,15 @@ func (t *Tailer) Run(ctx context.Context) {
 		}
 	}
 
-	var partial string
+	var (
+		partial     string
+		rotatedSeen time.Time // zero unless the path now points at a new inode
+		drainSize   int64
+	)
+	drain := t.Drain
+	if drain <= 0 {
+		drain = DefaultDrain
+	}
 	for {
 		if ctx.Err() != nil {
 			return
@@ -142,12 +161,38 @@ func (t *Tailer) Run(ctx context.Context) {
 		}
 
 		if newIno := inodeOf(st); newIno != ino {
-			t.logf("tail: %s rotated, reopening from start of the new file", t.path)
-			file.Close()
-			file = nil
-			partial = ""
+			// Rotated by rename: the daemon may still append to the old
+			// inode until it reopens. Keep draining it until the grace
+			// period has passed and it has stopped growing.
+			cur, curErr := file.Stat()
+			if rotatedSeen.IsZero() {
+				t.logf("tail: %s rotated, draining the old file before switching", t.path)
+				rotatedSeen = time.Now()
+				if curErr == nil {
+					drainSize = cur.Size()
+				}
+			}
+			grew := curErr == nil && cur.Size() != drainSize
+			if grew {
+				drainSize = cur.Size()
+			}
+			if !grew && time.Since(rotatedSeen) >= drain {
+				t.logf("tail: %s drained, reopening from start of the new file", t.path)
+				if partial != "" && t.onLine != nil {
+					t.onLine(strings.TrimRight(partial, "\r\n"))
+				}
+				file.Close()
+				file = nil
+				partial = ""
+				rotatedSeen = time.Time{}
+				continue
+			}
+			if !sleep() {
+				return
+			}
 			continue
 		}
+		rotatedSeen = time.Time{}
 
 		if st.Size() < lastSize {
 			t.logf("tail: %s truncated in place (%d -> %d bytes), resuming from start", t.path, lastSize, st.Size())

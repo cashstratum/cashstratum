@@ -176,3 +176,57 @@ func TestMissingFileWaits(t *testing.T) {
 		t.Fatalf("got %v", got)
 	}
 }
+
+func TestFollowRotatedFileThenLivePath(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "log")
+	rot := p + ".20261213"
+	appendTo(t, rot, "a\nb\nc\n")
+	f, err := os.Open(rot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1000, 0)
+	tl, err := Follow(p, f, 2, Options{Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tl.Close()
+	// The live path does not exist yet: the rotated file is followed and
+	// the cursor describes it.
+	if got := texts(poll(t, tl)); !reflect.DeepEqual(got, []string{"b", "c"}) {
+		t.Fatalf("got %v", got)
+	}
+	appendTo(t, rot, "d\n")
+	if got := texts(poll(t, tl)); !reflect.DeepEqual(got, []string{"d"}) {
+		t.Fatalf("got %v", got)
+	}
+	if c := tl.Cursor(); c.Offset != 8 || c.HeadLen != 8 {
+		t.Fatalf("cursor %+v", c)
+	}
+	// The pool reopens its path; late lines in the rotated file still come
+	// first, then the new file.
+	appendTo(t, p, "x\n")
+	appendTo(t, rot, "e\n")
+	if got := texts(poll(t, tl)); !reflect.DeepEqual(got, []string{"e", "x"}) {
+		t.Fatalf("got %v", got)
+	}
+	appendTo(t, rot, "f\n")
+	now = now.Add(DefaultDrain)
+	if got := texts(poll(t, tl)); !reflect.DeepEqual(got, []string{"f"}) || tl.Draining() {
+		t.Fatalf("got %v draining %v", got, tl.Draining())
+	}
+	if _, err := Follow(p, mustOpen(t, rot), 1<<20, Options{}); err != ErrCursorMismatch {
+		t.Fatalf("offset past end: %v", err)
+	}
+}
+
+func mustOpen(t *testing.T, p string) *os.File {
+	t.Helper()
+	f, err := os.Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { f.Close() })
+	return f
+}

@@ -264,9 +264,14 @@ later from `/user-file` — that endpoint only ever reports *now*.
 
 **Caveats.**
 
-- It greps the live log only. The engine ships no log rotation, so a height stays resolvable
-  exactly as long as that file retains the lines. Treat the call as a one-shot enrichment fired
-  soon after the solve, and persist the parsed row yourself.
+- It greps the live log first, then the rotated siblings (`cashstratum.log.YYYYMMDD`,
+  `.YYYYMMDD.N`, either with `.gz`), newest to oldest, and stops at the first file holding the
+  block. The daemon reopens its log by path every 60 seconds, so rename-based rotation is safe
+  (never `copytruncate`); the recommended naming is `cashstratum.log.YYYYMMDD`, gzipped
+  afterwards, which `clean-old-blocks.sh` indexes and prunes through `ROTATED_LOG_DAYS`. The
+  standalone cashtop tool (github.com/cashstratum/cashtop) can perform this rotation, opt-in. A
+  height stays resolvable as long as a log holding it is kept. Treat the call as a one-shot
+  enrichment fired soon after the solve, and persist the parsed row yourself.
 - `found: false` therefore means *"not in the current log"*, never *"no such block"*. When
   `found` is false, `lines` is **`null`, not `[]`** — guard the iteration.
 - Found responses are cached in-process for the life of the service.

@@ -366,7 +366,56 @@ bool sv2_decode_submit_shares_extended(const uint8_t *payload, uint32_t len,
 	    !sv2_read_u32(&p, end, &out->base.version) ||
 	    !sv2_read_b0_32(&p, end, out->extranonce, &out->extranonce_len))
 		return false;
+	/* Trailing bytes are TLV fields, read with sv2_tlv_user_identity()
+	 * only once an extension that adds them has been negotiated */
+	out->tlv_offset = (uint32_t)(p - payload);
 	return true;
+}
+
+int sv2_tlv_user_identity(const uint8_t *tlv, uint32_t len, char *out, size_t outsz)
+{
+	uint32_t off = 0;
+	int ret = SV2_TLV_NONE;
+
+	if (out && outsz)
+		out[0] = '\0';
+	if (!tlv)
+		return len ? SV2_TLV_INVALID : SV2_TLV_NONE;
+	while (off < len) {
+		uint16_t ext, vlen;
+		uint8_t field;
+		uint32_t i;
+
+		/* A partial header, or a value running past the end, makes the
+		 * whole message malformed, as it does in the SRI parser */
+		if (len - off < SV2_TLV_HEADER_LEN)
+			return SV2_TLV_INVALID;
+		ext = (uint16_t)tlv[off] | ((uint16_t)tlv[off + 1] << 8);
+		field = tlv[off + 2];
+		vlen = (uint16_t)tlv[off + 3] | ((uint16_t)tlv[off + 4] << 8);
+		off += SV2_TLV_HEADER_LEN;
+		if (vlen > len - off)
+			return SV2_TLV_INVALID;
+		if (ext == SV2_EXT_WORKER_HASHRATE && field == SV2_TLV_USER_IDENTITY) {
+			/* Every user_identity must be valid; the first is used */
+			if (vlen > SV2_MAX_TLV_USER_IDENTITY)
+				return SV2_TLV_INVALID;
+			for (i = 0; i < vlen; i++) {
+				if (tlv[off + i] < 0x20 || tlv[off + i] > 0x7e)
+					return SV2_TLV_INVALID;
+			}
+			if (ret == SV2_TLV_NONE) {
+				if (out && outsz > vlen) {
+					memcpy(out, tlv + off, vlen);
+					out[vlen] = '\0';
+				}
+				ret = SV2_TLV_FOUND;
+			}
+		}
+		/* Any other type is skipped */
+		off += vlen;
+	}
+	return ret;
 }
 
 bool sv2_decode_close_channel(const uint8_t *payload, uint32_t len,
@@ -1587,31 +1636,48 @@ bool sv2_decode_request_extensions_error(const uint8_t *payload, uint32_t len,
 	return p == end;
 }
 
-uint8_t *sv2_reply_request_extensions_unsupported(const uint8_t *payload, uint32_t len,
-						  uint16_t *request_id_out,
-						  uint16_t *count_out,
-						  size_t *replylen)
+uint8_t *sv2_reply_request_extensions(const uint8_t *payload, uint32_t len,
+				      const uint16_t *supported, unsigned int nsupported,
+				      uint16_t *request_id_out, uint16_t *count_out,
+				      uint32_t *accepted_out, size_t *replylen)
 {
 	struct sv2_request_extensions req;
+	struct sv2_request_extensions_success ok;
 	uint8_t pbuf[6 + SV2_MAX_REQ_EXTENSIONS * 2];
+	uint32_t accepted = 0;
 	size_t plen = 0;
 	uint8_t *frame = NULL;
 	uint8_t msg_type;
+	unsigned int i, j;
 
 	if (replylen)
 		*replylen = 0;
-	if (!replylen || !sv2_decode_request_extensions(payload, len, &req))
+	if (accepted_out)
+		*accepted_out = 0;
+	if (!replylen || !sv2_decode_request_extensions(payload, len, &req) ||
+	    nsupported > 32 || (nsupported && !supported))
 		return NULL;
 	if (request_id_out)
 		*request_id_out = req.request_id;
 	if (count_out)
 		*count_out = req.count;
 
-	if (req.count == 0) {
-		struct sv2_request_extensions_success ok;
+	/* Supported ids in the order they were requested, each listed once */
+	memset(&ok, 0, sizeof(ok));
+	ok.request_id = req.request_id;
+	for (i = 0; i < req.count; i++) {
+		for (j = 0; j < nsupported; j++) {
+			if (req.extensions[i] == supported[j] && !(accepted & (1u << j))) {
+				accepted |= 1u << j;
+				ok.extensions[ok.count++] = supported[j];
+				break;
+			}
+		}
+	}
 
-		memset(&ok, 0, sizeof(ok));
-		ok.request_id = req.request_id;
+	/* Success, possibly empty when nothing was requested, unless none of
+	 * the requested extensions is supported (extension 0x0001 4.1) */
+	if (req.count == 0 || ok.count) {
 		if (!sv2_encode_request_extensions_success(pbuf, sizeof(pbuf), &plen, &ok))
 			return NULL;
 		msg_type = SV2_MSG_REQUEST_EXTENSIONS_SUCCESS;
@@ -1630,5 +1696,16 @@ uint8_t *sv2_reply_request_extensions_unsupported(const uint8_t *payload, uint32
 	if (!sv2_build_frame(SV2_EXT_NEGOTIATION, msg_type, pbuf, (uint32_t)plen,
 			     &frame, replylen))
 		return NULL;
+	if (accepted_out)
+		*accepted_out = accepted;
 	return frame;
+}
+
+uint8_t *sv2_reply_request_extensions_unsupported(const uint8_t *payload, uint32_t len,
+						  uint16_t *request_id_out,
+						  uint16_t *count_out,
+						  size_t *replylen)
+{
+	return sv2_reply_request_extensions(payload, len, NULL, 0, request_id_out,
+					    count_out, NULL, replylen);
 }

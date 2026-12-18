@@ -95,7 +95,9 @@ static void dec_instance_ref(sdata_t *s, stratum_instance_t *c) { (void)s; (void
 static void check_best_diff(sdata_t *s, user_instance_t *u, worker_instance_t *w, double d, stratum_instance_t *c) { (void)s;(void)u;(void)w;(void)d;(void)c; }
 static double pool_best_diff(sdata_t *s) { (void)s; return 0; }
 static bool new_share(sdata_t *s, const unsigned char *h, int64_t id) { (void)s;(void)h;(void)id; return unique_share; }
-static void add_submit(stratum_instance_t *c, double d, bool valid, bool submit) { (void)c;last_valid=valid;last_submit=submit;if(valid||submit)credited+=d; }
+static void add_submit_worker(stratum_instance_t *c, worker_instance_t *w, double d, bool valid, bool submit) { (void)c;(void)w;last_valid=valid;last_submit=submit;if(valid||submit)credited+=d; }
+static worker_instance_t *sv2_named_worker(sdata_t *s, stratum_instance_t *c, const char *name, bool create) { (void)s;(void)name;(void)create; return c->worker_instance; }
+static void sv2_named_best(sdata_t *s, worker_instance_t *w, double d) { (void)s;(void)w;(void)d; }
 static bool client_active(stratum_instance_t *c) { return c->authorised; }
 static void stratum_send_diff(sdata_t *s, stratum_instance_t *c) { (void)s;(void)c;diff_sent++; }
 typedef struct { double value; } yyjson_mut_val;
@@ -142,28 +144,28 @@ int main(void) {
     unique_share=false; reset_rejects();
     assert(stale_accounting(&data,hash,100,64,64,true,true,true));
     assert(!stale_accounting(&data,hash,100,1000000,64,true,true,false));
-    assert(!stratifier_sv2_account_share(1,100,hash,1000000,64,err,sizeof(err),&network));
+    assert(!stratifier_sv2_account_share(1,100,hash,1000000,64,err,sizeof(err),&network,NULL));
     assert(!strcmp(err,"duplicate-share") && !last_valid && !last_submit && credited==0 && !network);
     assert(reject_total==1 && rejects[RB_DUPLICATE]==1 && !strcmp(last_reject_reason,"duplicate-share"));
     /* Meeting workbase difficulty but missing the client's target cannot count. */
     unique_share=true; reset_rejects();
     assert(!stale_accounting(&data,hash,100,1,64,true,true,false));
     assert(stale_accounting(&data,hash,100,64,64,true,true,false));
-    assert(!stratifier_sv2_account_share(1,100,hash,1,64,err,sizeof(err),&network));
+    assert(!stratifier_sv2_account_share(1,100,hash,1,64,err,sizeof(err),&network,NULL));
     assert(!strcmp(err,"difficulty-too-low") && !last_submit && credited==0);
     assert(reject_total==1 && rejects[RB_LOWDIFF]==1 && !strcmp(last_reject_reason,"difficulty-too-low"));
     /* Work from before the last tip change must never be credited. */
     reset_rejects(); data.blockchange_id=101;
-    assert(!stratifier_sv2_account_share(1,100,hash,64,64,err,sizeof(err),&network));
+    assert(!stratifier_sv2_account_share(1,100,hash,64,64,err,sizeof(err),&network,NULL));
     assert(!strcmp(err,"stale-share") && credited==0 && rejects[RB_STALE]==1);
     data.blockchange_id=100;
     reset_rejects();
-    assert(stratifier_sv2_account_share(1,100,hash,64,64,err,sizeof(err),&network));
+    assert(stratifier_sv2_account_share(1,100,hash,64,64,err,sizeof(err),&network,NULL));
     assert(last_valid && credited==64 && reject_total==0);
     /* Retarget grace credits the job_diff the work was issued at. */
     credited=0; reset_rejects();
     client.diff=128;client.old_diff=64;client.diff_change_job_id=101;
-    assert(stratifier_sv2_account_share(1,100,hash,64,64,err,sizeof(err),&network));
+    assert(stratifier_sv2_account_share(1,100,hash,64,64,err,sizeof(err),&network,NULL));
     assert(last_valid && credited==64 && reject_total==0);
     return 0;
 }

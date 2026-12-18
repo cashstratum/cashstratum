@@ -60,6 +60,15 @@ auth/payout scenario against the plan's acceptance matrix.
 - `1` — at least one assertion FAILed.
 - `2` — missing prerequisites; nothing was started.
 
+### Scenario 25 — a daemonised (`-D`) start keeps its log file
+Starts a separate `ckpool -B -D` instance on port 3352 whose btcd points at
+`127.0.0.1:1`, where nothing listens. It asserts that the start returns 0,
+that `<sockdir>main.pid` names a running process, and that the log file gains
+a btcd connection failure line. Only the process that keeps running after the
+fork logs those lines. The daemon is then stopped by the pid in that file.
+It needs no node, so `./testing/regtest-e2e.sh --daemonise-only` runs it on
+its own with only `jq` and a built `src/ckpool`.
+
 ### Scenario 8's sensitivity guard
 Scenario 8 (`scenario_8_per_user_round_independence`) proves the pool-wide
 per-solve reset with a **behavioural clause** (the finder's post-solve
@@ -209,6 +218,38 @@ Like the other scenarios it needs Linux (`epoll`) and BCHN; on macOS only the
 static checks apply: `python3 -m py_compile testing/reject_stats_regression.py`
 and `bash -n testing/regtest-e2e.sh`.
 
+### Scenario 24 — the node's maxtime, or a 600 s fallback, caps share ntime
+
+A node can state the latest block time it accepts as `maxtime` in
+`getblocktemplate`; a block stamped later is rejected as time-too-new. With no
+`maxtime`, the pool caps the roll at a fixed 600 s past the template time.
+
+BCHN 29.2.0 sends no `maxtime`, so `testing/maxtime_regression.py probe --roll
+600` first checks the fallback on the difficulty-policy pool, speaking raw
+stratum V1 (no hashing): twelve submits at the job's ntime + 601 are all
+rejected as `Ntime out of range`, and a submit at + 600 gets a reply that is not
+an ntime reject.
+
+The scenario then runs its own pool (port 3341) against
+`testing/maxtime_regression.py proxy` (port 18545), a JSON-RPC forwarder that
+adds a fixed `maxtime` 900 s ahead to every template and passes everything else
+through. That is further out than the fallback, so the probe shows the node's
+limit is honoured rather than clipped to 600 s:
+
+- twelve submits at `maxtime + 1` are all rejected as `Ntime out of range`;
+- a submit at `maxtime` gets a reply that is not an ntime reject (`Above
+  target`); no reply fails the check.
+
+The harness also checks that the pool's templates came through the proxy, that
+the pool log never shows a block solve refused for its ntime, that the node's
+height is unchanged across the burst (no miner runs here), and logs the
+node's own template time fields. A found block is submitted anywhere inside
+7000 s or `maxtime`, whichever reaches further. That path is not reached
+here, because the pool floors regtest's network difficulty at 1, so an
+unhashed share never qualifies as a block. The scenario runs last.
+Static checks on macOS: `python3 -m py_compile testing/maxtime_regression.py`
+and `bash -n testing/regtest-e2e.sh`.
+
 ## Installer and retention regression fixtures
 
 Run `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s testing -p '*regression*.py' -v`.
@@ -303,3 +344,41 @@ Where it runs automatically:
   runner with cargo preinstalled.
 - The clean-host Docker harness's `--enable-sv2` leg (see above) also enables and
   runs the interop test.
+
+## Proxy version-rolling end-to-end check
+
+`proxy_vrolling_e2e.py` runs a built daemon in proxy mode (`-p`, `-u`, and a binary
+named `csproxy`) between a fake SV1 upstream and a raw-socket miner, and checks what
+each side sees when a miner rolls version bits:
+
+- `mining.configure` is the first line on every fresh upstream connection, and the
+  upstream's answer (granted, narrower, refused, error, null, `true` without a mask,
+  unparseable, silent, or arriving after authorisation) sets the grant.
+- The configure reply a miner gets carries that grant; a zero grant answers
+  `"version-rolling": false`.
+- Submits with bits outside the grant are rejected locally with "Invalid version mask"
+  and never reach the upstream. In-grant rolled shares reach it with six params, plain
+  shares with five, and the upstream (which re-hashes every share itself) never sees a
+  share stripped of its bits.
+- An upstream `mining.set_version_mask` is relayed to configured miners only, and a
+  reconnect that narrows the grant reaches connected miners without a restart.
+- Shares credited locally equal shares the upstream accepted. Local credit is read
+  from the daemon log's `Accepted client` lines and cross-checked against the miner's
+  own accepted replies. This holds outside a grant change: a share in flight when the
+  upstream narrows the grant is credited locally and then dropped, and the drop is logged.
+
+Real share work is needed (the daemon refuses anything under difficulty 1, about 2^32
+hashes per share), so the job is fixed and the solutions are precomputed with
+`vroll_search.c`; the harness re-verifies them with `hashlib` before starting. The
+daemon is configured with `nonce2length` 4 against a 4 byte upstream extranonce2, which
+leaves no per-client extranonce bytes and keeps the solutions valid on every run.
+Linux only, since the daemon needs epoll.
+
+```bash
+cc -O3 -pthread testing/vroll_search.c -o /tmp/vroll_search   # only to regenerate fixtures
+python3 testing/proxy_vrolling_e2e.py --daemon src/ckpool [--only grant-full push ...]
+python3 testing/proxy_vrolling_e2e.py --print-search          # fixture regeneration commands
+```
+
+The run prints one PASS or FAIL line per assertion and ends with `N/M assertions
+passed`; the exit status is non-zero if any failed.

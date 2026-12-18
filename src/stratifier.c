@@ -43,6 +43,7 @@
 #include "connector.h"
 #include "dropreason.h"
 #include "generator.h"
+#include "ntime_window.h"
 #ifdef HAVE_SV2
 #include "sv2_strat.h"
 #include "sv2_jd.h"
@@ -232,6 +233,8 @@ struct user_instance {
 	time_t failed_authtime; /* Last time this username failed to authorise */
 	int auth_backoff; /* How long to reject any auth attempts since last failure */
 	bool throttled; /* Have we begun rejecting auth attempts */
+
+	bool sv2_named_cap_logged; /* Their per-user cap hit already logged */
 };
 
 /* Combined data from workers with the same workername */
@@ -381,6 +384,13 @@ struct stratum_instance {
 	int proxyid; /* Which proxy id  */
 	int subproxyid; /* Which subproxy */
 
+	/* Version rolling as last told to this client in proxy mode. Set when
+	 * mining.configure is answered and whenever mining.set_version_mask is
+	 * sent. Read and written with __atomic builtins: the grant walk runs on
+	 * another thread. */
+	bool version_rolling; /* Last configure reply said version-rolling true */
+	uint32_t version_mask; /* Mask the client was last told */
+
 	bool passthrough; /* Is this a passthrough */
 	bool trusted; /* Is this a trusted remote server */
 	bool remote; /* Is this a remote client on a trusted remote server */
@@ -404,6 +414,13 @@ struct stratum_instance {
 	tv_t last_subclient; /* Last time the token bucket was refilled */
 	time_t subclient_warned; /* Last time refusals were logged */
 	int64_t subclient_refused; /* Refusals since they were last logged */
+
+	/* Workers of this SV2 channel's user that its user_identity TLVs
+	 * have named, see sv2_named_worker(). Changed under instance_lock;
+	 * workers are never freed, so the pointers stay valid. */
+	worker_instance_t **sv2_named;
+	int sv2_nnamed;
+	bool sv2_named_cap_logged; /* Its per-channel cap hit already logged */
 };
 
 struct share {
@@ -442,6 +459,11 @@ struct proxy_base {
 
 	int nonce2len;
 	int enonce2varlen;
+
+	/* Version bits this upstream lets miners roll, already limited to the
+	 * local version_mask. 0 when it granted none. Written under
+	 * sdata->workbase_lock and read with __atomic_load_n. */
+	uint32_t version_mask;
 
 	bool subscribed;
 	bool notified;
@@ -545,6 +567,9 @@ struct stratifier_data {
 
 	int64_t workbase_id;
 	int64_t blockchange_id;
+	/* maxtime of the newest workbase, 0 when it stated none, read without
+	 * the workbase lock through node_maxtime() */
+	uint32_t node_maxtime;
 	int session_id;
 	char lasthash[68];
 	char lastswaphash[68];
@@ -952,6 +977,30 @@ static void clear_userwb(sdata_t *sdata, int64_t id)
 	ck_wunlock(&sdata->instance_lock);
 }
 
+static uint32_t node_maxtime(const sdata_t *sdata)
+{
+	return __atomic_load_n(&sdata->node_maxtime, __ATOMIC_RELAXED);
+}
+
+/* The forward ntime window for crediting a share on wb; see ntime_window.h. */
+static bool wb_ntime_ok(const sdata_t *sdata, const workbase_t *wb, uint32_t ntime)
+{
+	return ntime_in_window(ntime, wb->ntime32,
+			       ntime_effective_max(wb->maxtime, node_maxtime(sdata)),
+			       wb->time_fixed);
+}
+
+/* The window for submitting a found block: NTIME_SOLVE_MAX or the node's
+ * maxtime, whichever reaches further. It is wider than the credit window: a
+ * share past that is refused, but its block is still submitted, as refusing a
+ * solved block can't save its reward and the maxtime known here may already be
+ * out of date. */
+static bool solve_ntime_ok(const sdata_t *sdata, const workbase_t *wb, uint32_t ntime)
+{
+	return ntime_solve_in_window(ntime, wb->ntime32,
+				     ntime_effective_max(wb->maxtime, node_maxtime(sdata)));
+}
+
 static void clear_workbase(workbase_t *wb)
 {
 	if (ckpool.btcsolo)
@@ -1124,6 +1173,11 @@ static void send_node_workinfo(sdata_t *sdata, const workbase_t *wb)
 	yyjson_mut_obj_add_real(wb_doc, wb_val, "diff", wb->diff);
 	yyjson_mut_obj_add_int(wb_doc, wb_val, "version", wb->version);
 	yyjson_mut_obj_add_int(wb_doc, wb_val, "curtime", wb->curtime);
+	/* Only when stated, so a missing key keeps the fixed roll on the node */
+	if (wb->maxtime)
+		yyjson_mut_obj_add_uint(wb_doc, wb_val, "maxtime", wb->maxtime);
+	if (wb->time_fixed)
+		yyjson_mut_obj_add_bool(wb_doc, wb_val, "time_fixed", true);
 	yyjson_mut_obj_add_strcpy(wb_doc, wb_val, "prevhash", wb->prevhash);
 	yyjson_mut_obj_add_strcpy(wb_doc, wb_val, "ntime", wb->ntime);
 	yyjson_mut_obj_add_strcpy(wb_doc, wb_val, "bbversion", wb->bbversion);
@@ -1419,6 +1473,10 @@ static void add_base(sdata_t *sdata, workbase_t *wb, bool *new_block)
 	if (sdata->current_workbase)
 		tv_time(&sdata->current_workbase->retired);
 	sdata->current_workbase = wb;
+	/* Unconditionally: when a node stops stating maxtime (failover, IPC
+	 * work), later workbases fall back to the fixed roll; jobs already
+	 * issued keep their own maxtime */
+	__atomic_store_n(&sdata->node_maxtime, wb->maxtime, __ATOMIC_RELAXED);
 
 	/* Is this long enough to ensure we don't dereference a workbase
 	 * immediately? Should be unless clock changes 10 minutes so we use
@@ -2390,6 +2448,8 @@ static void add_node_base(yyjson_mut_val *val, bool trusted, int64_t client_id)
 	yyjson_mut_obj_dblcpy(&wb->diff, val, "diff");
 	yyjson_mut_obj_uintcpy(&wb->version, val, "version");
 	yyjson_mut_obj_uintcpy(&wb->curtime, val, "curtime");
+	yyjson_mut_obj_uintcpy(&wb->maxtime, val, "maxtime");
+	wb->time_fixed = yyjson_mut_get_bool(yyjson_mut_obj_get(val, "time_fixed"));
 	yyjson_mut_obj_strncpy(wb->prevhash, val, "prevhash", sizeof(wb->prevhash));
 	yyjson_mut_obj_strncpy(wb->ntime, val, "ntime", sizeof(wb->ntime));
 	sscanf(wb->ntime, "%x", &wb->ntime32);
@@ -2909,6 +2969,7 @@ static void __kill_instance(sdata_t *sdata, stratum_instance_t *client)
 	free(client->workername);
 	free(client->password);
 	free(client->useragent);
+	free(client->sv2_named);
 	memset(client, 0, sizeof(stratum_instance_t));
 	DL_APPEND2(sdata->recycled_instances, client, recycled_prev, recycled_next);
 }
@@ -3521,10 +3582,219 @@ static void dead_proxyid(sdata_t *sdata, const int id, const int subid, const bo
 		generator_recruit(proxyid, -headroom);
 }
 
+static void stratum_add_yysend(sdata_t *sdata, yyjson_mut_doc *doc, const int64_t client_id,
+			       const int msg_type);
+
+/* In proxy mode (-p, -u) shares are submitted upstream by the generator, so
+ * the version bits a miner may roll are those its upstream granted rather
+ * than the local version_mask. Passthrough, node and redirector modes relay
+ * the miner's own messages and keep the local mask. */
+static inline bool proxy_version_grants(void)
+{
+	return ckpool.proxy && !ckpool.passthrough;
+}
+
+static inline uint32_t proxy_grant(const proxy_t *proxy)
+{
+	return __atomic_load_n(&proxy->version_mask, __ATOMIC_ACQUIRE);
+}
+
+/* The grant of the subproxy this client is bound to. A client bound to none
+ * may roll nothing. */
+static uint32_t client_bound_grant(const stratum_instance_t *client)
+{
+	if (unlikely(!client->proxy))
+		return 0;
+	return proxy_grant(client->proxy);
+}
+
+/* What every live global subproxy grants. A client that has not subscribed
+ * yet may be bound to any of them, so it is offered only the bits all of them
+ * allow. 0 when none is live. */
+static uint32_t live_global_grant(sdata_t *ckp_sdata)
+{
+	proxy_t *proxy, *tmp, *subproxy, *subtmp;
+	uint32_t grant = 0;
+	bool found = false;
+
+	mutex_lock(&ckp_sdata->proxy_lock);
+	HASH_ITER(hh, ckp_sdata->proxies, proxy, tmp) {
+		HASH_ITER(sh, proxy->subproxies, subproxy, subtmp) {
+			if (!subproxy->global || !subproxy->subscribed || subproxy->dead)
+				continue;
+			if (found)
+				grant &= proxy_grant(subproxy);
+			else
+				grant = proxy_grant(subproxy);
+			found = true;
+		}
+	}
+	mutex_unlock(&ckp_sdata->proxy_lock);
+
+	return grant;
+}
+
+/* The mask a mining.configure reply offers in proxy mode: the bound grant
+ * once subscribed, the grant common to every live global subproxy before. */
+static uint32_t configure_grant(sdata_t *ckp_sdata, const stratum_instance_t *client)
+{
+	if (client->subscribed)
+		return client_bound_grant(client);
+	return live_global_grant(ckp_sdata);
+}
+
+/* Send mining.set_version_mask to a client by id. Never call with
+ * instance_lock held: sending to a subclient looks up its parent under that
+ * lock. */
+static void send_version_mask_id(sdata_t *sdata, const int64_t client_id, const uint32_t mask)
+{
+	yyjson_mut_doc *doc;
+	char mask_str[12];
+
+	sprintf(mask_str, "%08x", mask);
+	doc = yyjson_mut_pack("{s[s]snss}", "params", mask_str, "id", "method",
+			      "mining.set_version_mask");
+	stratum_add_yysend(sdata, doc, client_id, SM_CONFIGURE);
+}
+
+/* Tell a client which version bits it may roll from now on, and remember
+ * what it was told. */
+static void send_version_mask(sdata_t *sdata, stratum_instance_t *client, const uint32_t mask)
+{
+	__atomic_store_n(&client->version_mask, mask, __ATOMIC_RELEASE);
+	send_version_mask_id(sdata, client->id, mask);
+}
+
+/* A client that negotiated version rolling before it subscribed was offered
+ * the common grant, and the subproxy it was then bound to (a per-user proxy
+ * included) may grant something else. Its grant may also have changed while
+ * its configure reply was being built. Tell it the bound grant when that
+ * differs from what it was last told. */
+static void sync_version_mask(sdata_t *sdata, stratum_instance_t *client)
+{
+	uint32_t grant, told;
+
+	if (!proxy_version_grants() || !client->subscribed)
+		return;
+	if (!__atomic_load_n(&client->version_rolling, __ATOMIC_ACQUIRE))
+		return;
+	told = __atomic_load_n(&client->version_mask, __ATOMIC_ACQUIRE);
+	/* Repeat if the grant changes again while this is sent, so the last
+	 * mask the client hears is the current one */
+	while ((grant = client_bound_grant(client)) != told) {
+		LOGINFO("Client %s bound to proxy %d:%d told version mask %08x instead of %08x",
+			client->identity, client->proxyid, client->subproxyid, grant, told);
+		send_version_mask(sdata, client, grant);
+		told = grant;
+	}
+}
+
+/* A subproxy's grant changed from old to grant. Every client bound to it that
+ * negotiated version rolling is told the new mask, 00000000 included. Clients
+ * that never sent mining.configure are not sent a method they did not ask
+ * for. Every submit from either is checked against the new grant. */
+static void version_grant_changed(sdata_t *sdata, const proxy_t *proxy, const uint32_t old,
+				  const uint32_t grant)
+{
+	stratum_instance_t *client, *tmp;
+	int bound = 0, told = 0, size = 0, i;
+	int64_t *ids = NULL;
+
+	if (!proxy_version_grants() || old == grant)
+		return;
+
+	/* Choose the clients and record the new mask on them under the lock,
+	 * then send once it is released: sending to a subclient takes the
+	 * same lock to find its parent. */
+	ck_rlock(&sdata->instance_lock);
+	HASH_ITER(hh, sdata->stratum_instances, client, tmp) {
+		if (client->proxy != proxy || client->dropped)
+			continue;
+		bound++;
+		if (!__atomic_load_n(&client->version_rolling, __ATOMIC_ACQUIRE))
+			continue;
+		if (told == size) {
+			size = size ? size * 2 : 16;
+			ids = ckrealloc(ids, sizeof(*ids) * size);
+		}
+		__atomic_store_n(&client->version_mask, grant, __ATOMIC_RELEASE);
+		ids[told++] = client->id;
+	}
+	ck_runlock(&sdata->instance_lock);
+
+	for (i = 0; i < told; i++)
+		send_version_mask_id(sdata, ids[i], grant);
+	free(ids);
+
+	if (!grant) {
+		LOGNOTICE("Upstream proxy %d:%d no longer grants version rolling (was %08x), "
+			  "sent version mask 00000000 to %d of %d bound clients",
+			  proxy->id, proxy->subid, old, told, bound);
+	} else {
+		LOGNOTICE("Upstream proxy %d:%d version mask changed %08x to %08x, "
+			  "sent to %d of %d bound clients", proxy->id, proxy->subid, old, grant,
+			  told, bound);
+	}
+}
+
+/* The generator reports a new version rolling grant for a subproxy, pushed by
+ * its upstream with mining.set_version_mask. */
+static void update_vmask(const char *cmd)
+{
+	sdata_t *sdata = ckpool.sdata, *dsdata;
+	int id = 0, subid = 0;
+	uint32_t grant = 0, old;
+	proxy_t *proxy;
+	const char *buf;
+	yyjson_val *val;
+	yyjson_doc *doc;
+
+	if (unlikely(strlen(cmd) < 7)) {
+		LOGWARNING("Zero length string passed to update_vmask");
+		return;
+	}
+	buf = cmd + 6; /* "vmask=" */
+	LOGDEBUG("Update version mask: %s", buf);
+
+	doc = yyjson_read(buf, strlen(buf), 0);
+	if (unlikely(!doc)) {
+		LOGWARNING("Failed to json decode in update_vmask");
+		return;
+	}
+	val = yyjson_doc_get_root(doc);
+	if (unlikely(!yyjson_obj_get_int(&id, val, "proxy") ||
+		     !yyjson_obj_get_int(&subid, val, "subproxy"))) {
+		LOGWARNING("Failed to json decode proxy in update_vmask %s", buf);
+		yyjson_doc_free(doc);
+		return;
+	}
+	/* A message naming the subproxy but no usable mask withdraws the
+	 * grant rather than leaving the old one in place. */
+	if (unlikely(!yyjson_obj_get_uint32(&grant, val, "version_mask")))
+		grant = 0;
+	yyjson_doc_free(doc);
+	grant &= ckpool.version_mask;
+
+	proxy = existing_subproxy(sdata, id, subid);
+	if (!proxy) {
+		LOGINFO("No existing subproxy %d:%d to update version mask", id, subid);
+		return;
+	}
+
+	dsdata = proxy->sdata;
+	ck_wlock(&dsdata->workbase_lock);
+	old = proxy->version_mask;
+	__atomic_store_n(&proxy->version_mask, grant, __ATOMIC_RELEASE);
+	ck_wunlock(&dsdata->workbase_lock);
+
+	version_grant_changed(sdata, proxy, old, grant);
+}
+
 static void update_subscribe(const char *cmd)
 {
 	sdata_t *sdata = ckpool.sdata, *dsdata;
 	int id = 0, subid = 0, userid = 0;
+	uint32_t grant = 0, old_grant;
 	proxy_t *proxy, *old = NULL;
 	yyjson_val *val;
 	yyjson_doc *doc;
@@ -3590,7 +3860,15 @@ static void update_subscribe(const char *cmd)
 
 	dsdata = proxy->sdata;
 
+	/* The version bits this upstream granted. No grant, or one that can't
+	 * be read, means no version rolling through it. */
+	if (!yyjson_obj_get_uint32(&grant, val, "version_mask"))
+		grant = 0;
+	grant &= ckpool.version_mask;
+
 	ck_wlock(&dsdata->workbase_lock);
+	old_grant = proxy->version_mask;
+	__atomic_store_n(&proxy->version_mask, grant, __ATOMIC_RELEASE);
 	/* Length is checked by generator */
 	strcpy(proxy->enonce1, yyjson_get_str(yyjson_obj_get(val, "enonce1")));
 	proxy->enonce1constlen = strlen(proxy->enonce1) / 2;
@@ -3673,6 +3951,19 @@ static void update_subscribe(const char *cmd)
 		LOGWARNING("Only able to set nonce2len %d of requested %d on proxy %d:%d",
 			   proxy->enonce2varlen, ckpool.nonce2length, id, subid);
 	yyjson_doc_free(doc);
+
+	if (proxy_version_grants()) {
+		if (subid)
+			LOGINFO("Upstream pool %d:%d version mask %08x", id, subid, grant);
+		else
+			LOGNOTICE("Upstream pool %d version mask %08x", id, grant);
+	}
+	/* A replacement upstream may grant different bits. dead_proxyid() above
+	 * only asks the bound clients to reconnect, and some of them stay
+	 * bound and keep submitting until they do, so they are told the new
+	 * grant now and their shares are checked against it from here on. */
+	if (old)
+		version_grant_changed(sdata, proxy, old_grant, grant);
 
 	/* Set the priority on a new proxy now that we have all the fields
 	 * filled in to push it to its correct priority position in the
@@ -5946,7 +6237,11 @@ retry:
 		goto retry;
 	}
 
-	LOGDEBUG("Stratifier received request: %s", buf);
+	if (cmd_carries_secret(buf))
+		LOGDEBUG("Stratifier received request: %.*s=<redacted>",
+			 (int)strcspn(buf, "="), buf);
+	else
+		LOGDEBUG("Stratifier received request: %s", buf);
 	if (cmdmatch(buf, "update")) {
 		update_base(sdata, GEN_PRIORITY);
 	} else if (cmdmatch(buf, "subscribe")) {
@@ -5957,6 +6252,9 @@ retry:
 		update_notify(buf);
 	} else if (cmdmatch(buf, "diff")) {
 		update_diff(buf);
+	} else if (cmdmatch(buf, "vmask")) {
+		/* Upstream changed the version bits it grants */
+		update_vmask(buf);
 	} else if (cmdmatch(buf, "dropclient")) {
 		int drop_reason = DR_OTHER, drop_errno = 0;
 		int64_t client_id;
@@ -7278,8 +7576,12 @@ static user_instance_t *generate_user(stratum_instance_t *client,
 		 * mines to the pool's own bchaddress. */
 		if (!addr_valid && ckpool.btcsolo) {
 			if (looks_like_address(username)) {
-				LOGWARNING("Username %s looks like a BCH address but failed validation",
-					   username);
+				if (bch_addr_unsupported_type(username, bch_get_cashaddr_prefix()))
+					LOGWARNING("Username %s is a valid CashAddr of a type the pool "
+						   "cannot pay", username);
+				else
+					LOGWARNING("Username %s looks like a BCH address but failed validation",
+						   username);
 			} else if (!user->pool_fallback) {
 				memcpy(txnbin, sdata->txnbin, sizeof(txnbin));
 				ck_wlock(&sdata->instance_lock);
@@ -7307,8 +7609,10 @@ static void check_global_user(user_instance_t *user, stratum_instance_t *client)
 	int proxyid = proxy->id;
 	char buf[256];
 
-	sprintf(buf, "globaluser=%d:%d:%"PRId64":%s,%s", proxyid, user->id, client->id,
-		user->username, client->password);
+	/* The username is held to 127 bytes and the password to 64, so this fits;
+	 * snprintf keeps it that way if either limit ever changes */
+	snprintf(buf, sizeof(buf), "globaluser=%d:%d:%"PRId64":%s,%s", proxyid, user->id,
+		 client->id, user->username, client->password);
 	send_proc(ckpool.generator,buf);
 }
 
@@ -7619,8 +7923,12 @@ static bool parse_authorise(stratum_instance_t *client, yyjson_mut_val *params_v
 	if (!ckpool.btcsolo || user->btcaddress || user->pool_fallback)
 		ret = true;
 	else if (looks_like_address(user->username)) {
-		*err_doc = yyjson_string("Invalid BCH address (bad checksum or wrong network) - "
-					 "check your username for typos");
+		if (bch_addr_unsupported_type(user->username, bch_get_cashaddr_prefix()))
+			*err_doc = yyjson_string("Unsupported CashAddr type - use a P2PKH (q...) "
+						 "or P2SH (p...) address");
+		else
+			*err_doc = yyjson_string("Invalid BCH address (bad checksum or wrong network) - "
+						 "check your username for typos");
 	}
 
 	/* We do the preauth etc. in remote mode, and leave final auth to
@@ -7803,12 +8111,15 @@ static int64_t vardiff_target(const double dsps, const int64_t cur_diff,
 	return optimal;
 }
 
-/* Needs to be entered with client holding a ref count. */
-static void add_submit(stratum_instance_t *client, const double diff, const bool valid,
-		       const bool submit)
+/* Needs to be entered with client holding a ref count. worker is credited
+ * with the share and its hashrate; it is the client's own worker except for
+ * an SV2 share whose user_identity TLV names another worker of the same user.
+ * Vardiff stays the client's: its rate, its difficulty, and the mindiff of
+ * its own worker. */
+static void add_submit_worker(stratum_instance_t *client, worker_instance_t *worker,
+			      const double diff, const bool valid, const bool submit)
 {
 	sdata_t *ckp_sdata = ckpool.sdata, *sdata = client->sdata;
-	worker_instance_t *worker = client->worker_instance;
 	double tdiff, bdiff, dsps, drr, network_diff, bias;
 	user_instance_t *user = client->user_instance;
 	int64_t next_blockid, optimal, mindiff;
@@ -7893,7 +8204,7 @@ static void add_submit(stratum_instance_t *client, const double diff, const bool
 	if (client->suggest_diff)
 		mindiff = client->suggest_diff;
 	else
-		mindiff = worker->mindiff;
+		mindiff = client->worker_instance->mindiff;
 
 	optimal = vardiff_target(dsps, client->diff, mindiff, ckpool.mindiff,
 				 ckpool.maxdiff, network_diff, &drr);
@@ -7921,6 +8232,12 @@ static void add_submit(stratum_instance_t *client, const double diff, const bool
 	client->old_diff = client->diff;
 	client->diff = optimal;
 	stratum_send_diff(sdata, client);
+}
+
+static void add_submit(stratum_instance_t *client, const double diff, const bool valid,
+		       const bool submit)
+{
+	add_submit_worker(client, client->worker_instance, diff, valid, submit);
 }
 
 static void
@@ -8083,12 +8400,20 @@ test_blocksolve(const stratum_instance_t *client, const workbase_t *wb, const uc
 	 * callers range check ntime as well but only after this is reached, and
 	 * only to report the share level error, so gate it here where every
 	 * submission path converges. */
-	/* Not before it nor more than 7000s after, measured so as not to wrap */
-	if (unlikely((uint32_t)(ntime32 - wb->ntime32) > 7000)) {
+	/* Not before it nor past both NTIME_SOLVE_MAX and the node's maxtime */
+	if (unlikely(!solve_ntime_ok(sdata, wb, ntime32))) {
 		LOGWARNING("Not submitting block solve with out of range ntime %u vs workbase %u !",
 			   ntime32, wb->ntime32);
 		return;
 	}
+	/* Past the node's maxtime the share is refused, but the block is still
+	 * submitted: refusing a found block can never save its reward, and the
+	 * maxtime known here is from the last template, so the node's limit may
+	 * already have moved past this ntime. */
+	if (unlikely(!wb_ntime_ok(sdata, wb, ntime32)))
+		LOGWARNING("Submitting block solve with ntime %u past node maxtime %u (workbase %u), node may reject it as time-too-new",
+			   ntime32, ntime_effective_max(wb->maxtime, node_maxtime(sdata)),
+			   wb->ntime32);
 
 	/* A block is invalid unless every transaction in it is final, coinbase
 	 * included. generate_coinbase() emits nSequence 0xffffffff with
@@ -8831,6 +9156,13 @@ bool stratifier_sv2_tip_for_jd(uint32_t *version_out, uint32_t *ntime_out,
 	return true;
 }
 
+uint32_t stratifier_sv2_node_maxtime(void)
+{
+	sdata_t *sdata = ckpool.sdata;
+
+	return sdata ? node_maxtime(sdata) : 0;
+}
+
 bool stratifier_sv2_custom_tip(uint8_t prev[32], uint32_t *nbits,
 				uint32_t *mintime, int *height, int64_t *wb_id)
 {
@@ -8890,11 +9222,140 @@ static bool new_share(sdata_t *sdata, const uchar *hash, const int64_t wb_id);
 static void check_best_diff(sdata_t *sdata, user_instance_t *user, worker_instance_t *worker,
 			    const double sdiff, stratum_instance_t *client);
 
+/* The most workers SV2 user_identity TLVs (extension 0x0002) may name, per
+ * channel and per user across its channels. Workers are never freed, so these
+ * bound what a farm proxy, or anyone with a channel, can make the pool keep. */
+#define SV2_NAMED_WORKERS_PER_CHANNEL	64
+#define SV2_NAMED_WORKERS_PER_USER	1024
+
+/* The best diff of an accepted share for the named worker it just made: the
+ * best-diff check ran before, against the worker the lookup found. Recorded
+ * as record_best_diff() records a worker's. */
+static void sv2_named_best(sdata_t *sdata, worker_instance_t *worker, const double sdiff)
+{
+	bool is_block = sdata->current_workbase &&
+			sdata->current_workbase->network_diff > 0 &&
+			sdiff >= sdata->current_workbase->network_diff * 0.999;
+
+	if (sdiff > worker->best_ever)
+		worker->best_ever = sdiff;
+	if (!is_block && sdiff > worker->best_diff)
+		worker->best_diff = sdiff;
+}
+
+static worker_instance_t *__sv2_channel_named(const stratum_instance_t *client,
+					      const char *workername)
+{
+	int i;
+
+	for (i = 0; i < client->sv2_nnamed; i++) {
+		if (!strcmp(client->sv2_named[i]->workername, workername))
+			return client->sv2_named[i];
+	}
+	return NULL;
+}
+
+/* The workers in a user's list, V1, named, and those restored from the user
+ * stats at startup alike. Entered with instance_lock held. */
+static int __user_workers(const user_instance_t *user)
+{
+	const worker_instance_t *worker;
+	int workers = 0;
+
+	DL_FOREACH(user->worker_instances, worker)
+		workers++;
+	return workers;
+}
+
+/*
+ * The worker an SV2 share is credited to when its user_identity TLV names one:
+ * "<account>.<name>", where <account> is the channel's own worker name up to
+ * its first '.' or '_', spelled as the channel spelled it, as a V1 worker
+ * name is. Always under the channel's own user, found or created there and
+ * nowhere else. Past the per-user cap counts every worker the user has, so
+ * workers restored at startup count too. The name is only a label: no user is created and
+ * nothing in it is read as an address. Without a name, or past a cap, it is
+ * the channel's own worker, and each cap is logged once. Only with create,
+ * which callers pass once a share has been accepted, may a worker be made or
+ * added to the channel; without it only the channel's named workers are
+ * looked at. Entered with client holding a ref count.
+ */
+static worker_instance_t *sv2_named_worker(sdata_t *sdata, stratum_instance_t *client,
+					   const char *name, const bool create)
+{
+	user_instance_t *user = client->user_instance;
+	char workername[sizeof(user->username) + 34];
+	bool channel_full = false, user_full = false, settled;
+	const char *own = client->worker_instance->workername;
+	worker_instance_t *worker;
+	size_t account;
+
+	if (!name || !name[0] || !user || strlen(name) > 32)
+		return client->worker_instance;
+	account = strcspn(own, "._");
+	if (account >= sizeof(user->username))
+		return client->worker_instance;
+	snprintf(workername, sizeof(workername), "%.*s.%s", (int)account, own, name);
+	if (!safecmp(workername, client->worker_instance->workername))
+		return client->worker_instance;
+
+	/* Already named on this channel, the usual case, or a cap already hit
+	 * and logged with no worker to find: settled under a read lock */
+	ck_rlock(&sdata->instance_lock);
+	worker = __sv2_channel_named(client, workername);
+	settled = worker || !create ||
+		  (client->sv2_nnamed >= SV2_NAMED_WORKERS_PER_CHANNEL &&
+		   client->sv2_named_cap_logged) ||
+		  (user->sv2_named_cap_logged && !__get_worker(user, workername));
+	ck_runlock(&sdata->instance_lock);
+	if (settled)
+		return worker ? worker : client->worker_instance;
+
+	/* Looked up again under the write lock, as shares on one channel are
+	 * accounted on several threads, so the caps can't be overshot */
+	ck_wlock(&sdata->instance_lock);
+	worker = __sv2_channel_named(client, workername);
+	if (!worker) {
+		if (client->sv2_nnamed >= SV2_NAMED_WORKERS_PER_CHANNEL) {
+			channel_full = !client->sv2_named_cap_logged;
+			client->sv2_named_cap_logged = true;
+		} else {
+			worker = __get_worker(user, workername);
+			if (!worker) {
+				if (__user_workers(user) >= SV2_NAMED_WORKERS_PER_USER) {
+					user_full = !user->sv2_named_cap_logged;
+					user->sv2_named_cap_logged = true;
+				} else {
+					worker = __create_worker(user, workername);
+				}
+			}
+			if (worker) {
+				if (!client->sv2_named)
+					client->sv2_named = ckalloc(SV2_NAMED_WORKERS_PER_CHANNEL *
+								    sizeof(*client->sv2_named));
+				client->sv2_named[client->sv2_nnamed++] = worker;
+			}
+		}
+	}
+	ck_wunlock(&sdata->instance_lock);
+
+	if (channel_full)
+		LOGNOTICE("SV2 client %s user %s named over %d workers, crediting more to %s",
+			  client->identity, user->username, SV2_NAMED_WORKERS_PER_CHANNEL,
+			  client->worker_instance->workername);
+	if (user_full)
+		LOGNOTICE("SV2 user %s named over %d workers, crediting more to each channel's own worker",
+			  user->username, SV2_NAMED_WORKERS_PER_USER);
+	return worker ? worker : client->worker_instance;
+}
+
 bool stratifier_sv2_submit_share(int64_t instance_id, int64_t workbase_id,
 				 uint32_t ntime, uint32_t nonce, uint32_t version,
 				 const char *nonce2hex_in, double job_diff,
-				 char *errbuf, size_t errbufsz, double *sdiff_out)
+				 char *errbuf, size_t errbufsz, double *sdiff_out,
+				 const char *worker_name)
 {
+	worker_instance_t *credited;
 	sdata_t *sdata = ckpool.sdata;
 	stratum_instance_t *client;
 	workbase_t *wb;
@@ -8973,6 +9434,8 @@ bool stratifier_sv2_submit_share(int64_t instance_id, int64_t workbase_id,
 	}
 	if (sdiff_out)
 		*sdiff_out = sdiff;
+	/* Only looked up here: a worker is made only for an accepted share */
+	credited = sv2_named_worker(sdata, client, worker_name, false);
 
 	/* client->best_diff is per-user-round state: a block found by another
 	 * user resets the pool-wide best but not this client's, so a share
@@ -8981,7 +9444,7 @@ bool stratifier_sv2_submit_share(int64_t instance_id, int64_t workbase_id,
 	 * again under stats_lock. */
 	if (sdiff > client->best_diff || sdiff > pool_best_diff(sdata)) {
 		user_instance_t *user = client->user_instance;
-		worker_instance_t *worker = client->worker_instance;
+		worker_instance_t *worker = credited;
 
 		if (sdiff > client->best_diff)
 			LOGINFO("SV2 user %s worker %s client %s new best diff %lf",
@@ -8997,8 +9460,8 @@ bool stratifier_sv2_submit_share(int64_t instance_id, int64_t workbase_id,
 		return false;
 	}
 	/* Compared as a difference, so a work time near the end of the range
-	 * can't wrap and let any time through */
-	if ((uint32_t)(ntime - wb->ntime32) > 7000) {
+	 * can't wrap and let any time through, and capped by the node's maxtime */
+	if (!wb_ntime_ok(sdata, wb, ntime)) {
 		snprintf(errbuf, errbufsz, "invalid-ntime");
 		account_reject(client, client->diff, RB_NTIME, "invalid-ntime");
 		put_workbase(sdata, wb);
@@ -9034,7 +9497,14 @@ bool stratifier_sv2_submit_share(int64_t instance_id, int64_t workbase_id,
 		submit = true;
 	ck_runlock(&sdata->workbase_lock);
 
-	add_submit(client, diff, result, submit && result);
+	if (result) {
+		worker_instance_t *looked_up = credited;
+
+		credited = sv2_named_worker(sdata, client, worker_name, true);
+		if (credited != looked_up)
+			sv2_named_best(sdata, credited, sdiff);
+	}
+	add_submit_worker(client, credited, diff, result, submit && result);
 	put_workbase(sdata, wb);
 	dec_instance_ref(sdata, client);
 	return result;
@@ -9084,12 +9554,27 @@ static bool sv2_custom_job_current(sdata_t *sdata, int64_t workbase_id)
 	return current;
 }
 
+bool stratifier_sv2_custom_solve(int64_t workbase_id, double sdiff)
+{
+	sdata_t *sdata = ckpool.sdata;
+	double network_diff = 0;
+
+	if (!sdata || !sv2_custom_job_current(sdata, workbase_id))
+		return false;
+	ck_rlock(&sdata->workbase_lock);
+	if (sdata->current_workbase)
+		network_diff = sdata->current_workbase->network_diff;
+	ck_runlock(&sdata->workbase_lock);
+	return network_diff > 0 && sdiff >= network_diff;
+}
+
 bool stratifier_sv2_account_share(int64_t instance_id, int64_t workbase_id,
 				  const unsigned char hash[32], double sdiff, double job_diff,
 				  char *errbuf, size_t errbufsz,
-				  bool *network_diff_met)
+				  bool *network_diff_met, const char *worker_name)
 {
 	sdata_t *sdata = ckpool.sdata;
+	worker_instance_t *credited;
 	stratum_instance_t *client;
 	double diff, network_diff = 0;
 	bool result = false, submit = false;
@@ -9116,6 +9601,8 @@ bool stratifier_sv2_account_share(int64_t instance_id, int64_t workbase_id,
 		dec_instance_ref(sdata, client);
 		return false;
 	}
+	/* Only looked up here: a worker is made only for an accepted share */
+	credited = sv2_named_worker(sdata, client, worker_name, false);
 	/* client->best_diff is per-user-round state: a block found by another
 	 * user resets the pool-wide best but not this client's, so a share
 	 * below the client's old best can still be the new pool best. The
@@ -9123,7 +9610,7 @@ bool stratifier_sv2_account_share(int64_t instance_id, int64_t workbase_id,
 	 * again under stats_lock. */
 	if (sdiff > client->best_diff || sdiff > pool_best_diff(sdata)) {
 		user_instance_t *user = client->user_instance;
-		worker_instance_t *worker = client->worker_instance;
+		worker_instance_t *worker = credited;
 
 		if (sdiff > client->best_diff)
 			LOGINFO("SV2 user %s worker %s client %s new best diff %lf",
@@ -9159,7 +9646,14 @@ bool stratifier_sv2_account_share(int64_t instance_id, int64_t workbase_id,
 	ck_runlock(&sdata->workbase_lock);
 	if (network_diff_met && result && sdiff >= network_diff && network_diff > 0)
 		*network_diff_met = true;
-	add_submit(client, diff, result, submit && result);
+	if (result) {
+		worker_instance_t *looked_up = credited;
+
+		credited = sv2_named_worker(sdata, client, worker_name, true);
+		if (credited != looked_up)
+			sv2_named_best(sdata, credited, sdiff);
+	}
+	add_submit_worker(client, credited, diff, result, submit && result);
 	dec_instance_ref(sdata, client);
 	return result;
 }
@@ -9301,8 +9795,8 @@ static void submit_share(stratum_instance_t *client, const int64_t jobid, const 
 	snprintf(enonce2, sizeof(enonce2), "%s%s",
 		 client->enonce1var, nonce2 ? nonce2 : "");
 	/* version_mask carries the client's BIP320 version-rolling bits so an SV2
-	 * upstream proxy can reconstruct the full nVersion for SubmitSharesExtended.
-	 * SV1 upstream proxysend ignores it. */
+	 * upstream proxy can reconstruct the full nVersion for SubmitSharesExtended,
+	 * and an SV1 upstream receives them as the sixth mining.submit parameter. */
 	doc = yyjson_mut_pack("{sIsssssssIsisisi}", "jobid", jobid, "nonce2", enonce2,
 			      "ntime", ntime, "nonce", nonce, "client_id", client->id,
 			      "proxy", client->proxyid, "subproxy", client->subproxyid,
@@ -9447,6 +9941,20 @@ static bool parse_submit(stratum_instance_t *client, yyjson_mut_val *params_val,
 	version_mask = yyjson_mut_get_str(yyjson_mut_arr_get(params_val, 5));
 	if (version_mask && strlen(version_mask) && validhex(version_mask)) {
 		sscanf(version_mask, "%x", &version_mask32);
+		/* In proxy mode the share goes upstream, so only the bits the
+		 * bound subproxy grants right now may be rolled, whether or
+		 * not this client ever sent mining.configure. */
+		if (proxy_version_grants()) {
+			uint32_t grant = client_bound_grant(client);
+
+			if (version_mask32 & ~grant) {
+				err = SE_INVALID_VERSION_MASK;
+				LOGNOTICE("Rejected client %s out of grant version bits: sent %08x, proxy %d:%d grant %08x, disallowed %08x",
+					  client->identity, version_mask32, client->proxyid,
+					  client->subproxyid, grant, version_mask32 & ~grant);
+				goto out;
+			}
+		}
 		// check version mask
 		if (version_mask32 && ((~ckpool.version_mask) & version_mask32) != 0) {
 			// means client changed some bits which server doesn't allow to change
@@ -9571,7 +10079,7 @@ static bool parse_submit(stratum_instance_t *client, yyjson_mut_val *params_val,
 	}
 no_stale:
 	/* Ntime cannot be less, but allow forward ntime rolling up to max */
-	if ((uint32_t)(ntime32 - wb->ntime32) > 7000) {
+	if (!wb_ntime_ok(sdata, wb, ntime32)) {
 		err = SE_NTIME_INVALID;
 		goto out_put;
 	}
@@ -10028,6 +10536,49 @@ static void add_remote_server(sdata_t *sdata, stratum_instance_t *client)
 	dec_instance_ref(sdata, client);
 }
 
+/* Answer mining.configure in proxy mode with the version bits the upstream
+ * granted, or version-rolling false when it granted none. The mask is the
+ * grant itself, whatever mask the miner asked for. Enter with client holding
+ * ref count. */
+static void proxy_configure(sdata_t *sdata, stratum_instance_t *client, const int64_t client_id,
+			    yyjson_mut_val *id_val)
+{
+	uint32_t grant = configure_grant(ckpool.sdata, client);
+	yyjson_mut_doc *doc;
+	yyjson_mut_val *root;
+	char version_str[12];
+
+	LOGINFO("Mining configure requested from %s %s, %s version mask %08x", client->identity,
+		client->address, client->subscribed ? "bound" : "common", grant);
+
+	doc = yyjson_mut_doc_new(&ckyyalc);
+	if (grant) {
+		sprintf(version_str, "%08x", grant);
+		root = yyjson_mut_pack_val(doc, "{s{sbss}sosn}",
+			"result",
+			"version-rolling", true,
+			"version-rolling.mask", version_str,
+			"id", id_val,
+			"error");
+	} else {
+		root = yyjson_mut_pack_val(doc, "{s{sb}sosn}",
+			"result",
+			"version-rolling", false,
+			"id", id_val,
+			"error");
+	}
+	yyjson_mut_doc_set_root(doc, root);
+	stratum_add_yysend(sdata, doc, client_id, SM_CONFIGURE);
+
+	/* Recorded after the reply is queued so that any mask change pushed to
+	 * this client reaches it after the reply, never before. */
+	__atomic_store_n(&client->version_mask, grant, __ATOMIC_RELEASE);
+	__atomic_store_n(&client->version_rolling, grant != 0, __ATOMIC_RELEASE);
+
+	/* The grant may have changed while the reply was built */
+	sync_version_mask(sdata, client);
+}
+
 /* Enter with client holding ref count */
 static void parse_method(sdata_t *sdata, stratum_instance_t *client,
 			 const int64_t client_id, yyjson_mut_val *id_val, yyjson_mut_val *method_val,
@@ -10078,8 +10629,12 @@ static void parse_method(sdata_t *sdata, stratum_instance_t *client,
 		yyjson_mut_doc_set_root(doc, root);
 
 		stratum_add_yysend(sdata, doc, client_id, SM_SUBSCRIBERESULT);
-		if (likely(client->subscribed))
+		if (likely(client->subscribed)) {
+			/* Before any work, so the first job is rolled within
+			 * the bound subproxy's grant */
+			sync_version_mask(sdata, client);
 			init_client(client, client_id);
+		}
 		return;
 	}
 
@@ -10164,6 +10719,11 @@ static void parse_method(sdata_t *sdata, stratum_instance_t *client,
 		yyjson_mut_val *root;
 
 		char version_str[12];
+
+		if (proxy_version_grants()) {
+			proxy_configure(sdata, client, client_id, id_val);
+			return;
+		}
 
 		LOGINFO("Mining configure requested from %s %s", client->identity,
 			client->address);

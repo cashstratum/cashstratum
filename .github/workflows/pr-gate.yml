@@ -283,8 +283,8 @@ jobs:
     # instead of a job cancel. The hosted profile exists because each block
     # costs ~2^32 hashes at the SV2 difficulty-1 floor, and a 2-core hosted
     # runner hashes slowly. Self-hosted: build ~1 min plus the full profile,
-    # which has its own 25 min step limit.
-    timeout-minutes: 50
+    # which has its own 65 min step limit, so the job allows 75.
+    timeout-minutes: 75
     permissions:
       contents: read
 
@@ -347,16 +347,21 @@ jobs:
           # 2 = missing prerequisites (a gate failure here)
           ./testing/sv2-regtest-e2e.sh
 
-      # The script's own ceilings (4 cores: 660 s per block, 900 s for the
-      # standard channel client) add up to ~43 min if every wait runs to its
-      # cap. The measured full-profile run is ~6 min on an idle runner, but the
-      # runners share one host with the money gate and manual runs, and a run
-      # under that load has taken 15.5 min. A 25 min limit still fails a stuck
-      # run here, with its logs collected, rather than on the job clock. The translator tarball is cached under ~/.cache/cashstratum-sv2
-      # (sha256 re-verified on every use), so only the first run downloads it.
+      # Worst case, every wait running to its cap on the 8-core runner
+      # (E2E_MINE_TIMEOUT 360 s): block 1 360 s, block 2 900 s, the worker
+      # names block 360 s, the standard channel client 900 s plus its block
+      # 60 s, and the P2SH32 block 900 s = 3480 s (58 min), plus ~5 min of
+      # setup, negatives and teardown = ~63 min. Blocks after the first wait
+      # 10 mean share times at the channel's difficulty and the measured miner
+      # hashrate, up to 900 s, so a diff-2 channel on a loaded runner reaches
+      # that ceiling. The measured run is ~6 min on an idle runner and 15.5 min
+      # under load. A 65 min limit covers the worst case and still fails a stuck
+      # run here, with its logs collected, rather than on the job clock. The
+      # translator tarball is cached under ~/.cache/cashstratum-sv2 (sha256
+      # re-verified on every use), so only the first run downloads it.
       - name: Stratum V2 end-to-end (full profile)
         if: runner.environment == 'self-hosted'
-        timeout-minutes: 25
+        timeout-minutes: 65
         env:
           SV2_E2E_PROFILE: full
         run: |

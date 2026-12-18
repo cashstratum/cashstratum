@@ -277,17 +277,23 @@ func TestRestartResumesWithoutRescan(t *testing.T) {
 	}
 }
 
-func TestSecondInstanceIsInMemory(t *testing.T) {
+func TestSecondInstanceIsReader(t *testing.T) {
 	e := newEnv(t)
 	a := e.open()
 	defer a.Close()
 	b := e.open()
 	defer b.Close()
-	if b.Info().Persistent || !a.Info().Persistent {
+	if b.Info().Persistent || !a.Info().Persistent || b.Info().Mode != ModeReader || a.Info().Mode != ModeWriter {
 		t.Fatalf("a=%+v b=%+v", a.Info(), b.Info())
 	}
+	if b.Info().Rescanned || b.Info().Lines != 0 {
+		t.Fatalf("reader parsed the log: %+v", b.Info())
+	}
 	if sessions(b.Snapshot()) != sessions(a.Snapshot()) {
-		t.Fatal("in-memory scan differs")
+		t.Fatal("reader state differs")
+	}
+	if _, err := Open(Options{Root: e.root, Mode: ModeWriter}); err != ErrLocked {
+		t.Fatalf("second writer: %v", err)
 	}
 }
 

@@ -20,14 +20,25 @@
 # translator's sample 10 TH/s would ask for a difficulty no CPU ever reaches.
 #
 # Checks:
-#   1. daemon log: "SV2 mining listen enabled", "SV2 SetupConnection ok"
+#   1. daemon log file: "SV2 mining listen enabled", "SV2 SetupConnection ok"
 #   2. the translator logs SubmitShares.Success
 #   3. at least two regtest blocks solved, each coinbase paying the CashAddr
 #      given as user_identity with the configured fee split, the second one
 #      after an external tip change
-#   4. optional leg: translator with required_extensions=[2], run only when the
-#      source answers RequestExtensions: the pool replies RequestExtensions.Error
-#      listing 2 as unsupported, and the client refuses that upstream
+#   4. worker-specific hashrate tracking (extension 0x0002):
+#        translator with required_extensions=[2], one channel per miner: the
+#        pool answers RequestExtensions.Success listing 2, the translator sends
+#        each downstream worker's name as a user_identity TLV, and the shares
+#        of a miner authorised as <address>.rig7 are credited to worker
+#        <address>.rig7 of that user in the pool's user stats (the full profile
+#        mines that block; the hosted profile stops after the negotiation)
+#        sv2_miner without RequestExtensions: an over-long TLV is ignored and
+#        the share fails on its job, invalid-job-id, as before
+#        sv2_miner with RequestExtensions([2]): Success listing 2; a 33 byte
+#        TLV is rejected as invalid-user-identity, a 32 byte one is not
+#        refused and the share fails on its job
+#        the scenario 1 translator, which negotiates nothing, has only its
+#        channel's own worker in its user's stats
 #   5. standard channel (test/sv2_miner, built on demand): a raw SV2 client
 #      opens a standard channel, mines on the merkle root it is sent, and gets
 #      SubmitShares.Success; the daemon logs the share accepted, and the block
@@ -54,7 +65,8 @@
 #                           the pinned sha256 on every use and replaced by a fresh
 #                           download on a mismatch; an unwritable directory just
 #                           means no cache. SV2_TRANSLATOR_TARBALL takes precedence
-#   E2E_MINE_TIMEOUT        block-finding ceiling in seconds
+#   E2E_MINE_TIMEOUT        block-finding wait in seconds (floor once scaled)
+#   E2E_MINE_TIMEOUT_MAX    ceiling for the hashrate-scaled wait (default 900)
 #   E2E_STD_TIMEOUT         ceiling for the standard channel client's share
 #   E2E_STANDARD_CHANNEL    1 runs the standard channel leg, 0 skips it. By
 #                           default it runs only where /proc/cpuinfo shows
@@ -124,10 +136,13 @@ for _p in "$SV2_PORT" "$SV2_PORT_FIXED"; do
 	fi
 done
 unset _p
-TRANSLATOR_PORT=34355
-TRANSLATOR_PORT_NEG=34356
-TRANSLATOR_PORT_EXT=34357
-TRANSLATOR_PORT_P2SH32=34358
+# Translator listen ports sit below Linux's ephemeral range (32768-60999 by
+# default), so an outgoing connection's source port can never take one first
+# and fail the bind.
+TRANSLATOR_PORT=24355
+TRANSLATOR_PORT_NEG=24356
+TRANSLATOR_PORT_EXT=24357
+TRANSLATOR_PORT_P2SH32=24358
 WALLET_NAME="sv2e2e"
 RPC_USER="sv2e2euser"
 RPC_PASS="sv2e2epass"
@@ -368,6 +383,7 @@ mature_chain_and_addresses() {
 	MINER_ADDR=$(bch_wallet getnewaddress "sv2-miner")
 	MINER_ADDR_EXT=$(bch_wallet getnewaddress "sv2-miner-ext")
 	MINER_ADDR_STD=$(bch_wallet getnewaddress "sv2-miner-standard")
+	MINER_ADDR_PROBE=$(bch_wallet getnewaddress "sv2-miner-tlv-probe")
 
 	# Same payload as MINER_ADDR with the last character flipped, so the
 	# CashAddr checksum fails (a realistic typo).
@@ -448,9 +464,11 @@ authority_key_from_log() {
 	printf '%s' "$key"
 }
 
-# write_translator_conf NAME DOWNSTREAM_PORT UPSTREAM_PORT AUTHORITY USER_IDENTITY [REQUIRED_EXT]
+# write_translator_conf NAME DOWNSTREAM_PORT UPSTREAM_PORT AUTHORITY USER_IDENTITY
+#                       [REQUIRED_EXT] [SUPPORTED_EXT] [AGGREGATE]
 write_translator_conf() {
 	local name="$1" dport="$2" uport="$3" auth="$4" ident="$5" reqext="${6:-}"
+	local supext="${7:-}" aggregate="${8:-false}"
 	local f="$WORKDIR/translator-$name.toml"
 	{
 		cat <<EOF
@@ -460,8 +478,8 @@ max_supported_version = 2
 min_supported_version = 2
 downstream_extranonce2_size = 4
 verify_payout = false
-aggregate_channels = false
-supported_extensions = []
+aggregate_channels = $aggregate
+supported_extensions = [$supext]
 EOF
 		[[ -n "$reqext" ]] && printf 'required_extensions = [%s]\n' "$reqext"
 		cat <<EOF
@@ -519,6 +537,90 @@ wait_for_height_above() {
 	done
 	[[ -n "$label" ]] && log "timing: $label NOT found after $((SECONDS - began)) s (cap $timeout s)" >&2
 	return 1
+}
+
+# miner_rate_hs -> hashes per second the CPU miner can sustain, empty when no
+# rate has been reported yet. Takes the newest minerd log that reported one
+# (a miner just started has none) and the lowest rate in it: the first reports
+# after a share are inflated by a short sampling window, and a low estimate
+# only lengthens the wait. With no accepted share anywhere yet, falls back to
+# miner_thread_rate_hs on the newest log.
+miner_rate_hs() {
+	local f out
+	for f in $(ls -t "$WORKDIR"/minerd-*.log 2>/dev/null || true); do
+		out=$(grep -Ei '[0-9.]+ *[kMG]?(hash(es)?|h)/s' "$f" 2>/dev/null | grep -i accepted |
+			grep -Eio '[0-9.]+ *[kMG]?(hash(es)?|h)/s' |
+			awk '{ v=$0; sub(/[^0-9.].*/, "", v); u=substr($0, length(v)+1); sub(/^ */, "", u)
+			       m=1; c=substr(u,1,1)
+			       if (c=="k"||c=="K") m=1e3; else if (c=="M") m=1e6; else if (c=="G") m=1e9
+			       r=v*m; if (r > 0 && (min == "" || r < min)) min=r }
+			     END { if (min != "") printf "%d", min }' || true)
+		if [[ -n "$out" ]]; then
+			printf '%s' "$out"
+			return 0
+		fi
+	done
+	miner_thread_rate_hs
+	return 0
+}
+
+# miner_thread_rate_hs -> the newest minerd log's hashrate before any share:
+# the sum of each thread's latest "thread N: ... X khash/s" report, skipping a
+# thread's first report, whose sampling window is too short to mean anything.
+# A thread that has reported only once doesn't count yet, which only lowers
+# the estimate. Empty when no thread has reported twice.
+miner_thread_rate_hs() {
+	local f
+	f=$(ls -t "$WORKDIR"/minerd-*.log 2>/dev/null | head -1 || true)
+	[[ -n "$f" ]] || return 0
+	grep -Eo 'thread [0-9]+: [0-9]+ hashes, [0-9.]+ *[kMG]?hash/s' "$f" 2>/dev/null |
+		awk '{ t=$2; v=$5; u=$6; m=1; c=substr(u,1,1)
+		       if (c=="k"||c=="K") m=1e3; else if (c=="M") m=1e6; else if (c=="G") m=1e9
+		       n[t]++; if (n[t] > 1) last[t]=v*m }
+		     END { for (t in last) sum+=last[t]; if (sum > 0) printf "%d", sum }' || true
+}
+
+# worker_diff WORKER -> the share difficulty the pool gave WORKER, from the
+# newest "Authorised client ... worker [prefix:]WORKER... with diff N" line in
+# the pool log (WORKER's CashAddr prefix is dropped, as the log may omit it).
+# Waits up to 20 s for that line (a miner just started may not have been
+# authorised yet) and falls back to 1, the SV2 floor.
+worker_diff() {
+	local worker="${1#*:}" waited=0 diff=""
+	while [[ $waited -lt 20 ]]; do
+		diff=$(grep -F "${worker}" "$LOGDIR/$INSTANCE.log" 2>/dev/null |
+			grep -Eo 'Authorised client .* with diff [0-9.]+' | tail -1 |
+			grep -Eo '[0-9.]+$' || true)
+		[[ -n "$diff" ]] && break
+		waited=$((waited + 1))
+		sleep 1
+	done
+	printf '%s' "${diff:-1}"
+}
+
+# block_wait_cap LABEL [WORKER] -> seconds to wait for one block. A share at
+# difficulty D costs about D * 2^32 hashes, and the pool may give a channel
+# more than the SV2 floor of 1, so on a loaded runner the fixed
+# E2E_MINE_TIMEOUT can sit below the mean. Scale it to 10 mean share times at
+# the measured minerd rate and WORKER's difficulty (1 when no WORKER is given
+# or none is logged): a miss within 10 mean times has a probability of about
+# e^-10. E2E_MINE_TIMEOUT stays the floor and E2E_MINE_TIMEOUT_MAX (default
+# 900 s) the ceiling. With no rate yet it is the floor.
+block_wait_cap() {
+	local label="$1" worker="${2:-}" rate cap="$E2E_MINE_TIMEOUT" want ceil diff=1
+	ceil="${E2E_MINE_TIMEOUT_MAX:-900}"
+	[[ $ceil -lt $E2E_MINE_TIMEOUT ]] && ceil="$E2E_MINE_TIMEOUT"
+	[[ -n "$worker" ]] && diff=$(worker_diff "$worker")
+	rate=$(miner_rate_hs || true)
+	if [[ -n "$rate" && "$rate" -gt 0 ]]; then
+		want=$(awk -v d="$diff" -v r="$rate" 'BEGIN { printf "%d", 10 * d * 4294967296 / r }')
+		(( want > cap )) && cap=$want
+		(( cap > ceil )) && cap=$ceil
+		log "timing: $label wait cap $cap s (diff $diff, minerd ${rate} H/s, floor $E2E_MINE_TIMEOUT s, ceiling $ceil s)" >&2
+	else
+		log "timing: $label wait cap $cap s (diff $diff, no minerd rate reported yet)" >&2
+	fi
+	printf '%s' "$cap"
 }
 
 # log_miner_rate -> last hashrate the CPU miner reported, else its share count
@@ -593,10 +695,9 @@ scenario_mine_two_blocks() {
 		return
 	fi
 
-	# Logged during config parsing, before the instance log file is opened, so
-	# it lands on the daemon's console output instead.
-	check "daemon log: SV2 mining listen enabled" \
-		"$(cat "$WORKDIR/$INSTANCE.stdout.log" "$LOGDIR/$INSTANCE.log" 2>/dev/null | grep -q 'SV2 mining listen enabled' && echo true || echo false)"
+	# Must be in the instance log file itself, not only on the console.
+	check "daemon log file: SV2 mining listen enabled" \
+		"$(grep -q 'SV2 mining listen enabled' "$LOGDIR/$INSTANCE.log" 2>/dev/null && echo true || echo false)"
 	check "daemon log: SV2 SetupConnection ok" \
 		"$(wait_for_log "$LOGDIR/$INSTANCE.log" 'SV2 SetupConnection ok' 30 && echo true || echo false)"
 
@@ -604,8 +705,16 @@ scenario_mine_two_blocks() {
 	run_miner "${MINER_ADDR}.w1" "$TRANSLATOR_PORT"
 	local pid="$MINER_LAST_PID"
 
-	local b1_timeout="$E2E_MINE_TIMEOUT"
-	[[ "$SV2_E2E_PROFILE" == hosted ]] && b1_timeout="$E2E_HOSTED_BLOCK_TIMEOUT"
+	local b1_timeout="$E2E_HOSTED_BLOCK_TIMEOUT" waited=0
+	if [[ "$SV2_E2E_PROFILE" != hosted ]]; then
+		# Block 1 comes before any share, so give minerd time for a second
+		# per-thread report (about 30 s in) and scale the wait to that rate
+		# and the channel's difficulty, which can be above 1
+		while [[ $waited -lt 45 && -z "$(miner_rate_hs)" ]]; do
+			sleep 3; waited=$((waited + 3))
+		done
+		b1_timeout=$(block_wait_cap "block 1" "${MINER_ADDR}.w1")
+	fi
 	height=$(wait_for_height_above "$start" "$b1_timeout" "block 1" || true)
 	if [[ -n "$height" ]]; then
 		hash=$(bch_cli getblockhash "$height")
@@ -627,7 +736,7 @@ scenario_mine_two_blocks() {
 	# new tip and still produce a valid block from it.
 	bch_cli generatetoaddress 1 "$MATURE_ADDR" >/dev/null
 	local ext_height; ext_height=$(bch_cli getblockcount)
-	height=$(wait_for_height_above "$ext_height" "$E2E_MINE_TIMEOUT" "block 2" || true)
+	height=$(wait_for_height_above "$ext_height" "$(block_wait_cap "block 2" "${MINER_ADDR}.w1")" "block 2" || true)
 	if [[ -n "$height" ]]; then
 		hash=$(bch_cli getblockhash "$height")
 	else
@@ -638,24 +747,121 @@ scenario_mine_two_blocks() {
 	stop_miner "$pid"
 }
 
-scenario_required_extensions() {
-	log "=== Scenario 2: translator with required_extensions=[2] ==="
-	if ! grep -q sv2_reply_request_extensions_unsupported "$REPO_ROOT/src/sv2_strat.c"; then
-		log "SKIP: this source has no RequestExtensions handler"
+# user_workers USER -> the worker names in USER's stats file, one per line
+user_workers() {
+	jq -r '.worker[]?.workername' "$LOGDIR/users/$1" 2>/dev/null || true
+}
+
+# worker_shares USER WORKER -> accepted shares of WORKER in USER's stats file
+worker_shares() {
+	jq -r --arg w "$2" '[.worker[]? | select(.workername == $w) | .shares][0] // 0' \
+		"$LOGDIR/users/$1" 2>/dev/null || echo 0
+}
+
+# wait_for_worker_shares USER WORKER [TIMEOUT] -> 0 once WORKER has shares in
+# USER's stats, which the pool rewrites every minute or so
+wait_for_worker_shares() {
+	local user="$1" worker="$2" timeout="${3:-150}" waited=0 n
+	while [[ $waited -lt $timeout ]]; do
+		n=$(worker_shares "$user" "$worker")
+		[[ "$n" =~ ^[0-9]+$ ]] && (( n > 0 )) && return 0
+		waited=$((waited + 1))
+		sleep 1
+	done
+	return 1
+}
+
+scenario_worker_names() {
+	log "=== Scenario 2: worker-specific hashrate tracking (extension 0x0002) ==="
+	local conf start height workers named="${MINER_ADDR_EXT}.rig7"
+
+	# The translator asks for extensions only when it requires them. It then
+	# sends the name the SV1 miner authorised with, after its first '.', as a
+	# user_identity TLV on every share of the miner's channel, which the pool
+	# knows by the translator's own identity: <user_identity>.minerN.
+	conf=$(write_translator_conf ext "$TRANSLATOR_PORT_EXT" "$SV2_PORT" "$AUTHORITY_KEY" \
+		"$MINER_ADDR_EXT" "2" "2")
+	start_translator ext "$conf" "$TRANSLATOR_PORT_EXT"
+	if ! wait_for_tcp 127.0.0.1 "$TRANSLATOR_PORT_EXT" 60; then
+		check "worker names: translator downstream port came up" "false"
 		return
 	fi
-	# The pool negotiates no optional extension yet, so it must answer
-	# RequestExtensions([2]) with RequestExtensions.Error listing 2 as unsupported.
-	# A client that *requires* the extension then refuses this upstream by design
-	# (the SRI translator falls back), so no mining is expected on this leg.
-	local conf
-	conf=$(write_translator_conf ext "$TRANSLATOR_PORT_EXT" "$SV2_PORT" "$AUTHORITY_KEY" "${MINER_ADDR_EXT}.w1" "2")
-	start_translator ext "$conf" "$TRANSLATOR_PORT_EXT"
-	check "required_extensions: pool answers RequestExtensions.Error with 2 unsupported" \
-		"$(wait_for_log "$WORKDIR/translator-ext.log" 'unsupported=\[2\]' 60 && echo true || echo false)"
-	check "required_extensions: client refuses the upstream it cannot use" \
-		"$(wait_for_log "$WORKDIR/translator-ext.log" 'RequiredExtensionsNotSupported' 15 && echo true || echo false)"
+	start=$(bch_cli getblockcount)
+	run_miner "${MINER_ADDR_EXT}.rig7" "$TRANSLATOR_PORT_EXT"
+	local pid="$MINER_LAST_PID"
+	check "worker names: pool answers RequestExtensions.Success listing 2" \
+		"$(wait_for_log "$WORKDIR/translator-ext.log" 'Extension negotiation success: supported=\[2\]' 60 && echo true || echo false)"
+	check "worker names: the translator accepts the upstream" \
+		"$(wait_for_log "$WORKDIR/translator-ext.log" 'Successfully negotiated extensions' 15 && echo true || echo false)"
+
+	if [[ "$SV2_E2E_PROFILE" == hosted ]]; then
+		log "SKIP: worker names block not mined in the hosted profile; the full profile covers it"
+		stop_miner "$pid"
+		stop_pid "$TRANSLATOR_LAST_PID"
+		return
+	fi
+	height=$(wait_for_height_above "$start" "$(block_wait_cap "worker names block" "$named")" "worker names block" || true)
+	check "worker names: a share through the translator was accepted (a block was found)" \
+		"$([[ -n "$height" ]] && echo true || echo false)"
+	check "worker names: shares credited to worker $named" \
+		"$(wait_for_worker_shares "$MINER_ADDR_EXT" "$named" 150 && echo true || echo false)"
+	workers=$(user_workers "$MINER_ADDR_EXT" | tr '\n' ' ')
+	log "worker names: $MINER_ADDR_EXT has workers: $workers"
+	log "worker names: $named has $(worker_shares "$MINER_ADDR_EXT" "$named") shares"
+	# The channel is <user_identity>.minerN, not the name: the translator logs
+	# OpenExtendedMiningChannel with that identity hex encoded. The pool
+	# writes no stats for a worker that never had a share, so the channel's
+	# own worker is checked by no other worker having any.
+	check "worker names: the channel opened as ${MINER_ADDR_EXT}.minerN" \
+		"$(grep -q "$(printf '%s.miner' "$MINER_ADDR_EXT" | od -An -tx1 | tr -d ' \n')" \
+			"$WORKDIR/translator-ext.log" && echo true || echo false)"
+	check "worker names: no other worker of the user got shares" \
+		"$(jq -e --arg w "$named" '[.worker[]? | select(.workername != $w) | .shares] | add // 0 | . == 0' \
+			"$LOGDIR/users/$MINER_ADDR_EXT" >/dev/null 2>&1 && echo true || echo false)"
+	stop_miner "$pid"
 	stop_pid "$TRANSLATOR_LAST_PID"
+}
+
+# Raw clients: a TLV is read only on a connection that negotiated 0x0002
+scenario_worker_name_probes() {
+	log "=== Scenario 2b: user_identity TLV with and without negotiation ==="
+	local long_name
+	long_name=$(printf 'w%.0s' $(seq 1 40))
+
+	run_sv2_miner tlv-plain -m tlv -o "127.0.0.1:$SV2_PORT" -k "$AUTHORITY_KEY" \
+		-u "${MINER_ADDR_PROBE}.tlv1" -w "$long_name" -T 30
+	check "no negotiation: a 40 byte TLV is ignored, the share fails on its job" \
+		"$(miner_said tlv-plain '^SubmitShares\.Error .*code=invalid-job-id$')"
+
+	run_sv2_miner tlv-long -m tlv -e -o "127.0.0.1:$SV2_PORT" -k "$AUTHORITY_KEY" \
+		-u "${MINER_ADDR_PROBE}.tlv2" -w "${long_name:0:33}" -T 30
+	check "negotiated: RequestExtensions.Success lists 2" \
+		"$(miner_said tlv-long '^RequestExtensions\.Success request_id=3 supported=\[2\]$')"
+	check "negotiated: a 33 byte TLV is rejected as invalid-user-identity" \
+		"$(miner_said tlv-long '^SubmitShares\.Error .*code=invalid-user-identity$')"
+
+	run_sv2_miner tlv-short -m tlv -e -o "127.0.0.1:$SV2_PORT" -k "$AUTHORITY_KEY" \
+		-u "${MINER_ADDR_PROBE}.tlv3" -w "${long_name:0:32}" -T 30
+	check "negotiated: a 32 byte TLV is not refused, the share fails on its job" \
+		"$(miner_said tlv-short '^SubmitShares\.Error .*code=invalid-job-id$')"
+
+	# A name holding a newline is refused, and cannot start a log line
+	run_sv2_miner tlv-nl -m tlv -e -o "127.0.0.1:$SV2_PORT" -k "$AUTHORITY_KEY" \
+		-u "${MINER_ADDR_PROBE}.tlv4" -w $'r\n[2026-01-01 00:00:00.003] Solved' -T 30
+	check "negotiated: a TLV holding a newline is rejected as invalid-user-identity" \
+		"$(miner_said tlv-nl '^SubmitShares\.Error .*code=invalid-user-identity$')"
+	check "negotiated: no log line starts with the TLV's injected stamp" \
+		"$(grep -q '^\[2026-01-01 00:00:00\.003\]' "$LOGDIR/$INSTANCE.log" && echo false || echo true)"
+
+	# The scenario 1 translator negotiated nothing. Its channels are named
+	# <address>.w1.minerN; had it sent its miner's name "w1" as a TLV, the pool
+	# would have credited a worker <address>.w1.
+	local workers other
+	workers=$(user_workers "$MINER_ADDR")
+	other=$(printf '%s\n' "$workers" | grep -vxF -- "" | grep -v -- "^${MINER_ADDR}\.w1\.miner[0-9]*\$" || true)
+	log "no negotiation: $MINER_ADDR has workers: $(printf '%s' "$workers" | tr '\n' ' ')"
+	check "no negotiation: the scenario 1 user has only its channel workers" \
+		"$([[ -n "$workers" && -z "$other" ]] && echo true || echo false)"
 }
 
 # run_sv2_miner NAME ARGS... -> runs test/sv2_miner, output in sv2-miner-NAME.log,
@@ -832,7 +1038,7 @@ scenario_p2sh32_identity() {
 	start=$(bch_cli getblockcount)
 	run_miner "${bare}.p4" "$TRANSLATOR_PORT_P2SH32"
 	pid="$MINER_LAST_PID"
-	height=$(wait_for_height_above "$start" "$E2E_MINE_TIMEOUT" "P2SH32 block" || true)
+	height=$(wait_for_height_above "$start" "$(block_wait_cap "P2SH32 block" "${bare}.p4")" "P2SH32 block" || true)
 	stop_miner "$pid"
 	stop_pid "$tpid"
 	if [[ -z "$height" ]]; then
@@ -888,7 +1094,8 @@ main() {
 	LOGDIR="$main_logdir"
 	log "profile: $SV2_E2E_PROFILE"
 	timed_scenario scenario_mine_two_blocks
-	timed_scenario scenario_required_extensions
+	timed_scenario scenario_worker_names
+	timed_scenario scenario_worker_name_probes
 	timed_scenario scenario_standard_channel
 	timed_scenario scenario_negatives
 	timed_scenario scenario_p2sh32_identity

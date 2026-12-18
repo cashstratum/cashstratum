@@ -1,7 +1,9 @@
 package poolindex
 
 import (
+	"bufio"
 	"bytes"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -131,32 +133,25 @@ func (ix *Index) scanHeightDir(dir string) bool {
 			f.Close()
 			continue
 		}
-		data := make([]byte, st.Size()-off)
-		m, _ := f.ReadAt(data, off)
-		f.Close()
-		data = data[:m]
-		end := bytes.LastIndexByte(data, '\n') + 1
-		for _, line := range strings.Split(string(data[:end]), "\n") {
-			if line == "" {
-				continue
-			}
+		end := eachLine(f, off, st.Size(), func(line string) {
 			sh, err := poolfmt.ParseSharelogLine(line)
 			if err != nil {
-				continue
+				return
 			}
 			ix.noteShareWorker(sh, byKey)
 			if !sh.Result {
-				continue
+				return
 			}
 			addr := PayoutAddress(sh)
 			if addr == "" {
-				continue
+				return
 			}
 			s.Work.Sums[addr] += sh.Diff
 			d.work[addr] = true
-		}
-		if end > 0 {
-			s.Work.Files[n] = off + int64(end)
+		})
+		f.Close()
+		if end > off {
+			s.Work.Files[n] = end
 			d.files[n] = true
 		}
 	}
@@ -516,46 +511,70 @@ func (ix *Index) scanRoundFile(path, key string) bool {
 	if st.Size() == off {
 		return true
 	}
-	data := make([]byte, st.Size()-off)
-	m, _ := f.ReadAt(data, off)
-	data = data[:m]
-	end := bytes.LastIndexByte(data, '\n') + 1
-	for _, line := range strings.Split(string(data[:end]), "\n") {
-		if line == "" {
-			continue
-		}
+	end := eachLine(f, off, st.Size(), func(line string) {
 		sh, err := poolfmt.ParseSharelogLine(line)
 		if err != nil || !sh.Result {
-			continue
+			return
 		}
 		t, ok := shareTime(sh)
 		if !ok || !t.After(s.Round.Since) {
-			continue
+			return
 		}
 		k := RoundKey(sh)
 		if k == "" {
-			continue
+			return
 		}
 		addRoundShare(s.Round.Sums, s.Round.Addrs, sh, t)
 		d.round = true
 		if sh.SDiff <= 0 {
-			continue
+			return
 		}
 		ix.noteBestMinute(t, sh.SDiff)
 		// A block-sized share belongs to a solve (confirmed, rejected or on a
 		// stale job), never to the round; keeping it as the worker's single
 		// maximum would hide every real share behind it.
 		if sh.IsBlock(s.NetDiff) {
-			continue
+			return
 		}
 		if cur, ok := s.Round.Best[k]; !ok || sh.SDiff > cur.Diff {
 			s.Round.Best[k] = BestShare{Address: k, Diff: sh.SDiff, Time: t}
 			d.round = true
 		}
-	}
-	if end > 0 {
-		s.Round.Files[key] = off + int64(end)
+	})
+	if end > off {
+		s.Round.Files[key] = end
 		d.round = true
 	}
 	return true
+}
+
+// eachLine streams the complete lines of f between off and size, calling fn
+// with each non-empty one (without its newline), and returns the offset just
+// past the last complete line. A trailing line still being written is left
+// for the next call.
+func eachLine(f *os.File, off, size int64, fn func(string)) int64 {
+	br := bufio.NewReaderSize(io.NewSectionReader(f, off, size-off), 256<<10)
+	pos, end := off, off
+	var long []byte
+	for {
+		chunk, err := br.ReadSlice('\n')
+		pos += int64(len(chunk))
+		if err == bufio.ErrBufferFull {
+			long = append(long, chunk...)
+			continue
+		}
+		if err != nil {
+			// EOF: whatever is left has no newline yet.
+			return end
+		}
+		line := chunk[:len(chunk)-1]
+		if long != nil {
+			line = append(long, line...)
+			long = nil
+		}
+		if len(line) > 0 {
+			fn(string(line))
+		}
+		end = pos
+	}
 }

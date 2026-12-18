@@ -198,6 +198,20 @@ struct proxy_instance {
 	tv_t total_last_decay;
 
 	bool no_params; /* Doesn't want any parameters on subscribe */
+	/* Never answered mining.configure, or lost the connection during it
+	 * CONFIGURE_MAX_LOSSES times in a row, so isn't offered version rolling
+	 * again */
+	bool no_configure;
+	/* Consecutive connections lost while offering mining.configure, reset
+	 * once it is answered */
+	int configure_losses;
+
+	/* Version bits this upstream lets shares roll, already limited to our
+	 * own version_mask. Zero when it refused, never answered or we never
+	 * asked. Written by the connecting and receiving threads and read by
+	 * proxysend, so only accessed through version_grant() and
+	 * set_version_grant(). */
+	uint32_t version_grant;
 
 	bool global;	/* Part of the global list of proxies */
 	bool disabled; /* Subproxy no longer to be used */
@@ -374,7 +388,7 @@ static bool server_alive(server_instance_t *si, bool pinging)
 	dealloc(cs->auth);
 	cs->auth = http_base64(userpass);
 	if (!cs->auth) {
-		LOGWARNING("Failed to create base64 auth from %s", userpass);
+		LOGWARNING("Failed to create base64 auth for user %s", si->auth);
 		dealloc(userpass);
 		return ret;
 	}
@@ -404,7 +418,11 @@ static bool server_alive(server_instance_t *si, bool pinging)
 	 * rtdonaddress are bech32 BTC addresses that BCH cannot even encode. */
 
 	if (!ckpool.node && !validate_address(cs, ckpool.btcaddress, &ckpool.script, &segwit_unused)) {
-		LOGWARNING("Invalid bchaddress: %s !", ckpool.btcaddress);
+		if (bch_addr_unsupported_type(ckpool.btcaddress, bch_get_cashaddr_prefix()))
+			LOGWARNING("Invalid bchaddress: %s ! Unsupported CashAddr type "
+				   "(use a P2PKH or P2SH address)", ckpool.btcaddress);
+		else
+			LOGWARNING("Invalid bchaddress: %s !", ckpool.btcaddress);
 		goto out;
 	}
 	si->alive = cs->alive = ret = true;
@@ -767,6 +785,15 @@ static char *next_proxy_line(connsock_t *cs, proxy_instance_t *proxi)
 	return buf;
 }
 
+/* Drop every line kept on the proxy recv list */
+static void discard_proxy_lines(proxy_instance_t *proxi)
+{
+	char *buf;
+
+	while ((buf = cached_proxy_line(proxi)))
+		free(buf);
+}
+
 /* For appending a line to the proxy recv list */
 static void append_proxy_line(proxy_instance_t *proxi, const char *buf)
 {
@@ -793,6 +820,160 @@ static inline bool parent_proxy(const proxy_instance_t *proxy)
 	return (proxy->parent == proxy);
 }
 
+/* JSON-RPC id of the BIP310 mining.configure sent to an SV1 upstream. It is
+ * negative so its reply can never be confused with the one to
+ * mining.subscribe (0), mining.authorize (42) or a share, whose ids count up
+ * from zero. */
+#define CONFIGURE_ID		(-1)
+/* Longest total wait, in seconds, for the answer to mining.configure */
+#define CONFIGURE_WAIT		5
+/* Most unrelated lines kept for later while waiting for that answer */
+#define CONFIGURE_MAX_LINES	64
+/* Consecutive connections lost during the offer before it is no longer made */
+#define CONFIGURE_MAX_LOSSES	2
+
+static inline uint32_t version_grant(proxy_instance_t *proxi)
+{
+	return __atomic_load_n(&proxi->version_grant, __ATOMIC_ACQUIRE);
+}
+
+static inline void set_version_grant(proxy_instance_t *proxi, const uint32_t grant)
+{
+	__atomic_store_n(&proxi->version_grant, grant, __ATOMIC_RELEASE);
+}
+
+/* The mining.configure request offering to roll the bits in mask. We can use
+ * any grant, so ask for no more than two bits as the minimum. */
+static yyjson_mut_doc *configure_request(const uint32_t mask)
+{
+	int min_bits = __builtin_popcount(mask);
+	char maskhex[12];
+
+	if (min_bits > 2)
+		min_bits = 2;
+	snprintf(maskhex, sizeof(maskhex), "%08x", mask);
+	return yyjson_mut_pack("{s:i,s:s,s:[[s],{s:s,s:i}]}",
+			       "id", CONFIGURE_ID,
+			       "method", "mining.configure",
+			       "params", "version-rolling",
+			       "version-rolling.mask", maskhex,
+			       "version-rolling.min-bit-count", min_bits);
+}
+
+/* Is this upstream message the reply to our mining.configure? */
+static bool configure_reply(yyjson_val *root)
+{
+	yyjson_val *id;
+
+	if (!yyjson_is_obj(root) || yyjson_obj_get(root, "method"))
+		return false;
+	id = yyjson_obj_get(root, "id");
+	return yyjson_is_int(id) && yyjson_get_sint(id) == CONFIGURE_ID;
+}
+
+/* The version bits a mining.configure reply grants, limited to local. Only
+ * an explicit "version-rolling": true with a mask we can parse grants
+ * anything; an error, false, null, or true without a usable mask is zero. */
+static uint32_t configure_grant(yyjson_val *root, const uint32_t local)
+{
+	yyjson_val *err, *res, *mask;
+	uint32_t upstream;
+
+	err = yyjson_obj_get(root, "error");
+	if (err && !yyjson_is_null(err))
+		return 0;
+	res = yyjson_obj_get(root, "result");
+	if (!yyjson_is_obj(res))
+		return 0;
+	if (!yyjson_is_true(yyjson_obj_get(res, "version-rolling")))
+		return 0;
+	mask = yyjson_obj_get(res, "version-rolling.mask");
+	if (!yyjson_is_str(mask) || !parse_version_mask(yyjson_get_str(mask), &upstream))
+		return 0;
+	return upstream & local;
+}
+
+/* A configure reply read anywhere but while waiting for it came too late:
+ * the grant was already settled without it, so it is dropped rather than
+ * taken as the answer to something else. */
+static bool late_configure_reply(proxy_instance_t *proxi, yyjson_val *root)
+{
+	if (!configure_reply(root))
+		return false;
+	LOGINFO("Proxy %d:%d %s ignoring late mining.configure reply, version rolling stays %08x",
+		proxi->id, proxi->subid, proxi->url, version_grant(proxi));
+	return true;
+}
+
+/* Outcomes of offering version rolling to an upstream */
+enum configure_result {
+	CONFIGURE_LOST = -1,	/* The connection failed */
+	CONFIGURE_SILENT,	/* No answer within CONFIGURE_WAIT seconds */
+	CONFIGURE_ANSWERED,	/* Answered, granting or refusing */
+};
+
+/* Offer BIP310 version rolling to an SV1 upstream ahead of mining.subscribe
+ * and settle this connection's grant from the answer. Anything else read
+ * while waiting is kept for later parsing. Unless the upstream answered with
+ * a mask we can use, the grant is zero.
+ * cs semaphore must be held */
+static enum configure_result offer_version_rolling(connsock_t *cs, proxy_instance_t *proxi)
+{
+	const uint32_t local = ckpool.version_mask;
+	float timeout = CONFIGURE_WAIT;
+	yyjson_mut_doc *req;
+	int lines = 0, len = 0;
+	bool sent;
+
+	set_version_grant(proxi, 0);
+	req = configure_request(local);
+	sent = send_yyjson_msg(cs, req);
+	yyjson_mut_doc_free(req);
+	if (!sent) {
+		LOGNOTICE("Proxy %d:%d %s failed to send mining.configure",
+			  proxi->id, proxi->subid, proxi->url);
+		return CONFIGURE_LOST;
+	}
+
+	while (lines < CONFIGURE_MAX_LINES && (len = read_socket_line(cs, &timeout)) > 0) {
+		yyjson_doc *doc = yyjson_read(cs->buf, strlen(cs->buf), 0);
+		yyjson_val *root = doc ? yyjson_doc_get_root(doc) : NULL;
+		uint32_t grant;
+
+		if (!configure_reply(root)) {
+			if (doc)
+				yyjson_doc_free(doc);
+			append_proxy_line(proxi, cs->buf);
+			lines++;
+			continue;
+		}
+		grant = configure_grant(root, local);
+		yyjson_doc_free(doc);
+		set_version_grant(proxi, grant);
+		if (grant) {
+			LOGNOTICE("Proxy %d:%d %s granted version rolling mask %08x",
+				  proxi->id, proxi->subid, proxi->url, grant);
+		} else {
+			LOGNOTICE("Proxy %d:%d %s version rolling not granted: %s",
+				  proxi->id, proxi->subid, proxi->url, cs->buf);
+		}
+		return CONFIGURE_ANSWERED;
+	}
+	if (len < 0) {
+		LOGNOTICE("Proxy %d:%d %s connection lost after mining.configure, version rolling off",
+			  proxi->id, proxi->subid, proxi->url);
+		return CONFIGURE_LOST;
+	}
+	if (lines >= CONFIGURE_MAX_LINES) {
+		LOGNOTICE("Proxy %d:%d %s no mining.configure reply within %d lines, version rolling off",
+			  proxi->id, proxi->subid, proxi->url, CONFIGURE_MAX_LINES);
+	} else {
+		LOGNOTICE("Proxy %d:%d %s no answer to mining.configure, version rolling off",
+			  proxi->id, proxi->subid, proxi->url);
+	}
+	return CONFIGURE_SILENT;
+}
+
 static void recruit_subproxies(proxy_instance_t *proxi, const int recruits);
 
 static bool parse_subscribe(connsock_t *cs, proxy_instance_t *proxi)
@@ -800,7 +981,7 @@ static bool parse_subscribe(connsock_t *cs, proxy_instance_t *proxi)
 	yyjson_val *res_val, *notify_val, *tmp;
 	yyjson_doc *val = NULL;
 	bool parsed, ret = false;
-	int retries = 0, size;
+	int retries = 0, late = 0, size;
 	const char *string;
 	char *buf, *old;
 
@@ -812,6 +993,20 @@ retry:
 		goto out;
 	}
 	LOGDEBUG("parse_subscribe received %s", buf);
+	/* A configure reply that missed its wait is dropped here; kept, it
+	 * would later be read as the authorise reply */
+	if (late < 3) {
+		yyjson_doc *doc = yyjson_read(buf, strlen(buf), 0);
+		bool skip = doc && late_configure_reply(proxi, yyjson_doc_get_root(doc));
+
+		if (doc)
+			yyjson_doc_free(doc);
+		if (skip) {
+			late++;
+			dealloc(buf);
+			goto retry;
+		}
+	}
 	/* Ignore err_val here stored in &tmp */
 	val = yyjson_msg_result(buf, &res_val, &tmp);
 	if (!val || !res_val) {
@@ -913,10 +1108,46 @@ out:
 /* cs semaphore must be held */
 static bool subscribe_stratum(connsock_t *cs, proxy_instance_t *proxi)
 {
+	/* Only offer version rolling upstream when we let miners roll at all,
+	 * and not to one that already gave up on the offer */
+	bool configure = ckpool.version_mask != 0 && !proxi->no_configure;
 	yyjson_mut_doc *req;
 	bool ret = false;
 
 retry:
+	/* Settle the version rolling grant first, so it is known before the
+	 * stratifier hears of this subscription. An upstream that never
+	 * answered is not asked again on any later connect of this proxy, so
+	 * the wait is paid once per proxy rather than on every reconnect.
+	 * Losing the connection during the offer may be a passing network
+	 * fault, so the offer is only withdrawn after CONFIGURE_MAX_LOSSES such
+	 * losses in a row. A lost connection is reconnected and subscribed
+	 * without the offer, and whatever it sent before hanging up goes with
+	 * that connection. The next connect of this proxy offers it again
+	 * unless the offer has been withdrawn. */
+	if (configure) {
+		enum configure_result res = offer_version_rolling(cs, proxi);
+
+		if (res == CONFIGURE_ANSWERED)
+			proxi->configure_losses = 0;
+		else {
+			configure = false;
+			if (res == CONFIGURE_SILENT ||
+			    ++proxi->configure_losses >= CONFIGURE_MAX_LOSSES)
+				proxi->no_configure = true;
+		}
+		if (res == CONFIGURE_LOST) {
+			discard_proxy_lines(proxi);
+			if (!connect_proxy(cs, proxi)) {
+				LOGNOTICE("Proxy %d:%d %s failed to reconnect in subscribe_stratum",
+					  proxi->id, proxi->subid, proxi->url);
+				ret = false;
+				goto out;
+			}
+		}
+	} else
+		set_version_grant(proxi, 0);
+
 	/* Attempt to connect with the client description g*/
 	if (!proxi->no_params) {
 		req = yyjson_mut_pack("{s:i,s:s,s:[s]}",
@@ -1897,6 +2128,47 @@ static void send_diff(proxy_instance_t *proxi)
 	free(buf);
 }
 
+/* An upstream mining.set_version_mask replaces this connection's grant,
+ * limited to our own mask. A mask we can't parse grants nothing, so shares
+ * with version bits stop being accepted rather than being sent on with bits
+ * the upstream may not allow. */
+static void parse_version_grant(proxy_instance_t *proxi, yyjson_val *params)
+{
+	const char *maskhex = yyjson_get_str(yyjson_arr_get_first(params));
+	uint32_t mask, grant = 0;
+
+	if (maskhex && parse_version_mask(maskhex, &mask))
+		grant = mask & ckpool.version_mask;
+	else {
+		LOGNOTICE("Proxy %d:%d %s sent an invalid mining.set_version_mask, version rolling off",
+			  proxi->id, proxi->subid, proxi->url);
+	}
+	if (grant != version_grant(proxi)) {
+		LOGNOTICE("Proxy %d:%d %s version rolling mask now %08x, was %08x",
+			  proxi->id, proxi->subid, proxi->url, grant, version_grant(proxi));
+	}
+	set_version_grant(proxi, grant);
+}
+
+/* Tell the stratifier this connection's current version rolling grant */
+static void send_version_grant(proxy_instance_t *proxi)
+{
+	proxy_instance_t *proxy = proxi->parent;
+	yyjson_mut_doc *doc;
+	char *msg, *buf;
+
+	doc = yyjson_mut_pack("{sisisI}",
+			      "proxy", proxy->id,
+			      "subproxy", proxi->subid,
+			      "version_mask", (int64_t)version_grant(proxi));
+	msg = yyjson_mut_write(doc, 0, NULL);
+	yyjson_mut_doc_free(doc);
+	ASPRINTF(&buf, "vmask=%s", msg);
+	free(msg);
+	send_proc(ckpool.stratifier, buf);
+	free(buf);
+}
+
 /*
  * Latch what we last said about this proxy's payout, so each distinct answer
  * costs one line rather than one per notify. Returns false when we have already
@@ -2044,6 +2316,12 @@ static bool parse_method(proxy_instance_t *proxi, const char *msg)
 
 	method = yyjson_obj_get(val, "method");
 	if (!method) {
+		/* A late configure reply is consumed here so it is never read
+		 * as the authorise reply or a share result */
+		if (late_configure_reply(proxi, val)) {
+			ret = true;
+			goto out;
+		}
 		/* Likely a share, look for harmless unhandled methods in
 		 * pool response */
 		if (strstr(msg, "mining.suggest")) {
@@ -2089,6 +2367,15 @@ static bool parse_method(proxy_instance_t *proxi, const char *msg)
 		ret = parse_diff(proxi, params);
 		if (likely(ret))
 			send_diff(proxi);
+		goto out;
+	}
+
+	/* Always handled, so one arriving during authorise can't be taken
+	 * as the authorise reply */
+	if (cmdmatch(buf, "mining.set_version_mask")) {
+		parse_version_grant(proxi, params);
+		send_version_grant(proxi);
+		ret = true;
 		goto out;
 	}
 
@@ -2220,15 +2507,24 @@ static proxy_instance_t *proxy_by_id(gdata_t *gdata, const int id)
 
 static void send_subscribe(proxy_instance_t *proxi)
 {
+	/* The version bits miners of this subscription may roll. An SV2
+	 * upstream carries the miner's bits in every share, so it keeps our
+	 * own mask. */
+	uint32_t vmask = version_grant(proxi);
 	yyjson_mut_doc *doc;
 	char *msg, *buf;
 
-	doc = yyjson_mut_pack("{ss,ss,ss,ss,si,si,ss,si,sb,si}",
+#ifdef HAVE_SV2
+	if (proxi->sv2)
+		vmask = ckpool.version_mask;
+#endif
+	doc = yyjson_mut_pack("{ss,ss,ss,ss,si,si,ss,si,sb,si,sI}",
 			      "baseurl", proxi->baseurl,
 			      "url", proxi->url, "auth", proxi->auth, "pass", proxi->pass,
 			      "proxy", proxi->id, "subproxy", proxi->subid,
 			      "enonce1", proxi->enonce1, "nonce2len", proxi->nonce2len,
-			      "global", proxi->global, "userid", proxi->userid);
+			      "global", proxi->global, "userid", proxi->userid,
+			      "version_mask", (int64_t)vmask);
 	msg = yyjson_mut_write(doc, 0, NULL);
 	yyjson_mut_doc_free(doc);
 	ASPRINTF(&buf, "subscribe=%s", msg);
@@ -2586,6 +2882,34 @@ static void add_yyjson_msgq(cs_msg_t **csmsgq, proxy_instance_t *proxy, yyjson_m
 	DL_APPEND(*csmsgq, csmsg);
 }
 
+/* Can a share rolling these version bits go upstream under this grant? No
+ * bits always can. */
+static inline bool version_bits_granted(const uint32_t bits, const uint32_t grant)
+{
+	return !(bits & ~grant);
+}
+
+/* The upstream mining.submit for a share. BIP310 adds the miner's version
+ * bits as a sixth parameter; a share that rolled none keeps the plain five. */
+static yyjson_mut_val *submit_request(yyjson_mut_doc *doc, const char *auth, yyjson_mut_val *jobid,
+				      const char *nonce2, const char *ntime, const char *nonce,
+				      const int64_t share_id, const uint32_t bits)
+{
+	char bitshex[12];
+
+	if (!bits) {
+		return yyjson_mut_pack_val(doc, "{s[sosss]sIss}", "params", auth,
+					   jobid, nonce2, ntime, nonce,
+					   "id", share_id,
+					   "method", "mining.submit");
+	}
+	snprintf(bitshex, sizeof(bitshex), "%08x", bits);
+	return yyjson_mut_pack_val(doc, "{s[sossss]sIss}", "params", auth,
+				   jobid, nonce2, ntime, nonce, bitshex,
+				   "id", share_id,
+				   "method", "mining.submit");
+}
+
 /* For processing and sending shares. proxy refers to parent proxy here */
 static void *proxy_send(void __maybe_unused *arg)
 {
@@ -2600,6 +2924,7 @@ static void *proxy_send(void __maybe_unused *arg)
 	while (42) {
 		int proxyid = 0, subid = 0;
 		int64_t share_id = 0;
+		uint32_t bits, grant;
 		proxy_instance_t *proxy, *subproxy;
 		yyjson_mut_val *root, *sroot, *jobid;
 		int64_t client_id = 0, id;
@@ -2662,6 +2987,18 @@ static void *proxy_send(void __maybe_unused *arg)
 			continue;
 		}
 
+		/* Version bits the upstream doesn't grant right now can't go
+		 * upstream, and stripping them would send different work, so
+		 * such a share is dropped. */
+		bits = 0;
+		yyjson_mut_obj_get_uint32(&bits, sroot, "version_mask");
+		grant = version_grant(subproxy);
+		if (unlikely(!version_bits_granted(bits, grant))) {
+			LOGNOTICE("Proxy %d:%d dropped share from client %"PRId64" with version bits %08x outside grant %08x",
+				  proxyid, subid, client_id, bits, grant);
+			continue;
+		}
+
 		doc = yyjson_mut_doc_new(&ckyyalc);
 		jobid = NULL;
 		mutex_lock(&gdata->notify_lock);
@@ -2678,13 +3015,11 @@ static void *proxy_send(void __maybe_unused *arg)
 			continue;
 		}
 
-		root = yyjson_mut_pack_val(doc, "{s[sosss]sIss}", "params", subproxy->auth,
-				jobid,
-				yyjson_mut_get_str(yyjson_mut_obj_get(sroot, "nonce2")),
-				yyjson_mut_get_str(yyjson_mut_obj_get(sroot, "ntime")),
-				yyjson_mut_get_str(yyjson_mut_obj_get(sroot, "nonce")),
-				"id", share_id,
-				"method", "mining.submit");
+		root = submit_request(doc, subproxy->auth, jobid,
+				      yyjson_mut_get_str(yyjson_mut_obj_get(sroot, "nonce2")),
+				      yyjson_mut_get_str(yyjson_mut_obj_get(sroot, "ntime")),
+				      yyjson_mut_get_str(yyjson_mut_obj_get(sroot, "nonce")),
+				      share_id, bits);
 		yyjson_mut_doc_set_root(doc, root);
 		add_yyjson_msgq(&csmsgq, subproxy, doc);
 		send_json_msgq(gdata, &csmsgq);
@@ -5930,17 +6265,17 @@ static void parse_globaluser(gdata_t *gdata, const char *buf)
 
 	sscanf(buf, "%d:%d:%"PRId64":%s", &proxyid, &userid, &clientid, pass);
 	if (unlikely(clientid < 0 || userid < 0 || proxyid < 0)) {
-		LOGWARNING("Failed to parse_globaluser ids from command %s", buf);
+		LOGWARNING("Failed to parse_globaluser ids from command");
 		return;
 	}
 	username = strsep(&pass, ",");
 	if (unlikely(!username)) {
-		LOGWARNING("Failed to parse_globaluser username from command %s", buf);
+		LOGWARNING("Failed to parse_globaluser username from command");
 		return;
 	}
 
-	LOGDEBUG("Checking userproxy proxy %d user %d:%"PRId64" worker %s pass %s",
-		 proxyid, userid, clientid, username, pass);
+	LOGDEBUG("Checking userproxy proxy %d user %d:%"PRId64" worker %s pass <redacted>",
+		 proxyid, userid, clientid, username);
 
 	if (unlikely(proxyid >= ckpool.proxies)) {
 		LOGWARNING("Trying to find non-existent proxy id %d in parse_globaluser", proxyid);
@@ -6008,7 +6343,11 @@ retry:
 	} while (!umsg);
 
 	buf = umsg->buf;
-	LOGDEBUG("Proxy received request: %s", buf);
+	if (cmd_carries_secret(buf))
+		LOGDEBUG("Proxy received request: %.*s=<redacted>",
+			 (int)strcspn(buf, "="), buf);
+	else
+		LOGDEBUG("Proxy received request: %s", buf);
 	if (cmdmatch(buf, "stats")) {
 		send_stats(gdata, umsg->sockd);
 	} else if (cmdmatch(buf, "list")) {

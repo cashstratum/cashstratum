@@ -138,8 +138,18 @@ void logmsg(int loglevel, const char *fmt, ...)
 	else
 		ASPRINTF(&log, "%s %s\n", stamp, buf);
 
+	/* The logger threads only start once the process has daemonised, since
+	 * a forked child would not inherit them. Until then there is only this
+	 * thread, so write straight to the console and, once it is open, to the
+	 * log file, with the console showing what the logger thread would. */
 	if (unlikely(!ckpool.console_logger)) {
-		fprintf(stderr, "%s", log);
+		if (logfd <= 0 || loglevel <= LOG_WARNING)
+			fprintf(stderr, "%s", log);
+		if (logfd > 0) {
+			flock(logfd, LOCK_EX);
+			fprintf(ckpool.logfp, "%s", log);
+			flock(logfd, LOCK_UN);
+		}
 		goto out_free;
 	}
 	if (unlikely(loglevel <= LOG_WARNING))
@@ -177,14 +187,17 @@ static void *ckmsg_queue(void *arg)
 		if (!primary->msgs)
 			cond_timedwait(primary->cond, primary->lock, &abs);
 		msg = primary->msgs;
-		if (msg)
+		if (msg) {
 			DL_DELETE(primary->msgs, msg);
+			__atomic_add_fetch(&primary->inflight, 1, __ATOMIC_SEQ_CST);
+		}
 		mutex_unlock(primary->lock);
 
 		if (!msg)
 			continue;
 		ckmsgq->func(msg->data);
 		free(msg);
+		__atomic_sub_fetch(&primary->inflight, 1, __ATOMIC_SEQ_CST);
 	}
 	return NULL;
 }
@@ -1131,10 +1144,57 @@ static void rm_namepid(const proc_instance_t *pi)
 	unlink(s);
 }
 
+/* Process that started the logger threads. A forked child (-D) has no copy
+ * of them, so it has nothing to wait for. */
+static pid_t logger_pid;
+
+/* Wait, for at most timeout_ms, until every message queued on ckmsgq has been
+ * handled, not merely taken off the list. Returns false on timeout. */
+static bool ckmsgq_drain(ckmsgq_t *ckmsgq, const int timeout_ms)
+{
+	ckmsgq_t *primary;
+	int waited = 0;
+
+	if (!ckmsgq || !ckmsgq->active)
+		return true;
+	/* Never wait for the calling thread itself */
+	if (pthread_equal(pthread_self(), ckmsgq->pth))
+		return true;
+	primary = ckmsgq->primary;
+	while (42) {
+		bool idle;
+
+		mutex_lock(primary->lock);
+		idle = !primary->msgs && !__atomic_load_n(&primary->inflight, __ATOMIC_SEQ_CST);
+		mutex_unlock(primary->lock);
+		if (idle)
+			return true;
+		if (waited >= timeout_ms)
+			return false;
+		cksleep_ms(5);
+		waited += 5;
+	}
+}
+
+/* Log lines are written by their own threads, so a fatal message logged just
+ * before exit() could be lost with the process. Run at exit to let them reach
+ * the log file and the console first; exit() flushes the streams afterwards.
+ * Bounded, so it can never hold exit up for long, and it must not log
+ * anything itself. */
+static void flush_loggers(void)
+{
+	if (getpid() != logger_pid)
+		return;
+	ckmsgq_drain(ckpool.logger, 2000);
+	ckmsgq_drain(ckpool.console_logger, 2000);
+}
+
 static void launch_logger(void)
 {
 	ckpool.logger = create_ckmsgq("logger", &proclog);
 	ckpool.console_logger = create_ckmsgq("conlog", &console_log);
+	logger_pid = getpid();
+	atexit(flush_loggers);
 }
 
 static void clean_up(void)
@@ -1172,7 +1232,8 @@ static bool _yyjson_get_string(char **store, yyjson_val *entry, const char *res)
 		return false;
 	}
 	buf = yyjson_get_str(entry);
-	LOGDEBUG("Json found entry %s: %s", res, buf);
+	LOGDEBUG("Json found entry %s: %s", res,
+		 conf_key_is_secret(res) ? "<redacted>" : buf);
 	*store = strdup(buf);
 	return true;
 }
@@ -1203,7 +1264,8 @@ bool yyjson_obj_get_string(char **store, yyjson_val *val, const char *res)
 		return false;
 	}
 	*store = strdup(yyjson_get_str(entry));
-	LOGDEBUG("Json found entry %s: %s", res, *store);
+	LOGDEBUG("Json found entry %s: %s", res,
+		 conf_key_is_secret(res) ? "<redacted>" : *store);
 	return true;
 }
 
@@ -1307,7 +1369,8 @@ bool yyjson_mut_obj_get_string(char **store, yyjson_mut_val *val, const char *re
 		return false;
 	}
 	*store = strdup(yyjson_mut_get_str(entry));
-	LOGDEBUG("Json found entry %s: %s", res, *store);
+	LOGDEBUG("Json found entry %s: %s", res,
+		 conf_key_is_secret(res) ? "<redacted>" : *store);
 	return true;
 }
 
@@ -1689,10 +1752,25 @@ static void append_sv2_serverurls(char **urls, int nurl, bool jd, int defport)
 		ckpool.server_sv2[idx] = true;
 		ckpool.server_sv2_jd[idx] = jd;
 		added++;
-		LOGWARNING("SV2 %s listen enabled on %s",
-			   jd ? "Job Declaration" : "mining", url);
 	}
 	ckpool.serverurls = n + added;
+}
+
+/* Called once the log file is open, so the lines reach it as well as the
+ * console. Config parsing runs before the log file exists. */
+static void log_sv2_listens(void)
+{
+	int i;
+
+	if (!ckpool.server_sv2)
+		return;
+	for (i = 0; i < ckpool.serverurls; i++) {
+		if (!ckpool.server_sv2[i])
+			continue;
+		LOGWARNING("SV2 %s listen enabled on %s",
+			   ckpool.server_sv2_jd && ckpool.server_sv2_jd[i] ?
+			   "Job Declaration" : "mining", ckpool.serverurl[i]);
+	}
 }
 #endif
 
@@ -2640,7 +2718,9 @@ int main(int argc, char **argv)
 	ASPRINTF(&ckpool.logfilename, "%s%s.log", ckpool.logdir, ckpool.name);
 	if (!open_logfile())
 		quit(1, "Failed to make open log file %s", buf);
-	launch_logger();
+#ifdef HAVE_SV2
+	log_sv2_listens();
+#endif
 
 	ckpool.main.processname = strdup("main");
 	ckpool.main.sockname = strdup("listener");
@@ -2682,9 +2762,13 @@ int main(int argc, char **argv)
 	}
 
 	if (ckpool.daemon) {
+		pid_t child;
 		int fd;
 
-		if (fork())
+		child = fork();
+		if (child < 0)
+			quit(1, "Failed to fork to daemonise");
+		if (child)
 			exit(0);
 		setsid();
 		fd = open("/dev/null",O_RDWR, 0);
@@ -2694,6 +2778,11 @@ int main(int argc, char **argv)
 			dup2(fd, STDERR_FILENO);
 		}
 	}
+
+	/* Threads are not copied by fork(), so the logger threads are only
+	 * started here, in the process that keeps running. Lines logged before
+	 * this point were written directly by logmsg(). */
+	launch_logger();
 
 	write_namepid(&ckpool.main);
 	open_process_sock(&ckpool.main, &ckpool.main.us);

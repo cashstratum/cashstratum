@@ -463,17 +463,61 @@ NOTIFYEOF
             echo -e "${RED}✗ CashStratum Notifier build failed - continuing without it${NC}"
         fi
     fi
-
-    # cashtop: read-only terminal dashboard. Interactive, so no unit or env file --
-    # post-install.sh only links it into the operator's home directory.
-    if (cd "$CURRENT_DIR/api" && go build -ldflags="-s -w" -o "$API_DIR/cashtop" ./cmd/cashtop); then
-        chmod +x "$API_DIR/cashtop"
-        cp "$API_DIR/cashtop" "$INSTALL_DIR/" 2>/dev/null || true
-        echo -e "${GREEN}✓ Built $API_DIR/cashtop${NC}"
-    else
-        echo -e "${RED}✗ cashtop build failed - continuing without it${NC}"
-    fi
 fi
+fi
+
+# ---------------------------------------------------------------------------
+# cashtop: read-only terminal dashboard, released from github.com/cashstratum/cashtop.
+# The installer fetches the pinned release for this host (no Go needed), verifies
+# its sha256 against the release checksums.txt and installs the binary at
+# $API_DIR/cashtop, where post-install.sh links it. Any failure only warns.
+# Bump CASHTOP_VERSION to pin a newer release.
+# ---------------------------------------------------------------------------
+CASHTOP_VERSION="${CASHTOP_VERSION:-2.0.0}"
+CASHTOP_BASE_URL="https://github.com/cashstratum/cashtop/releases/download/v${CASHTOP_VERSION}"
+CASHTOP_INSTALLED=false
+
+install_cashtop() {
+    local os arch asset tmp expected actual
+    case "$(uname -s)" in
+        Linux) os=linux ;;
+        Darwin) os=darwin ;;
+        *) echo -e "${YELLOW}⚠ cashtop: unsupported OS $(uname -s) - skipping${NC}"; return 1 ;;
+    esac
+    case "$(uname -m)" in
+        x86_64|amd64) arch=amd64 ;;
+        aarch64|arm64) arch=arm64 ;;
+        *) echo -e "${YELLOW}⚠ cashtop: unsupported architecture $(uname -m) - skipping${NC}"; return 1 ;;
+    esac
+    command -v curl >/dev/null 2>&1 || { echo -e "${YELLOW}⚠ cashtop: curl not found - skipping${NC}"; return 1; }
+    command -v sha256sum >/dev/null 2>&1 || { echo -e "${YELLOW}⚠ cashtop: sha256sum not found - skipping${NC}"; return 1; }
+    asset="cashtop_${CASHTOP_VERSION}_${os}_${arch}.tar.gz"
+    tmp=$(mktemp -d) || return 1
+    if ! curl -fsSL --retry 2 --max-time 120 -o "$tmp/$asset" "$CASHTOP_BASE_URL/$asset" \
+        || ! curl -fsSL --retry 2 --max-time 60 -o "$tmp/checksums.txt" "$CASHTOP_BASE_URL/checksums.txt"; then
+        rm -rf "$tmp"; return 1
+    fi
+    expected=$(awk -v f="$asset" '$2 == f {print $1}' "$tmp/checksums.txt")
+    actual=$(sha256sum "$tmp/$asset" | awk '{print $1}')
+    if [ -z "$expected" ] || [ "$expected" != "$actual" ]; then
+        echo -e "${RED}✗ cashtop checksum mismatch for $asset${NC}"
+        rm -rf "$tmp"; return 1
+    fi
+    if ! tar -xzf "$tmp/$asset" -C "$tmp" cashtop || [ ! -f "$tmp/cashtop" ]; then
+        rm -rf "$tmp"; return 1
+    fi
+    mkdir -p "$API_DIR" && install -m 0755 "$tmp/cashtop" "$API_DIR/cashtop" || { rm -rf "$tmp"; return 1; }
+    cp "$API_DIR/cashtop" "$INSTALL_DIR/" 2>/dev/null || true
+    rm -rf "$tmp"
+}
+
+echo
+echo "Installing cashtop $CASHTOP_VERSION..."
+if install_cashtop; then
+    CASHTOP_INSTALLED=true
+    echo -e "${GREEN}✓ Installed $API_DIR/cashtop ($CASHTOP_VERSION)${NC}"
+else
+    echo -e "${RED}✗ cashtop download failed - continuing without it${NC}"
 fi
 
 echo
@@ -533,6 +577,13 @@ echo -e "${GREEN}CashStratum Notifier:${NC}"
 echo "  Sub-second block notifications via ZMQ & stratum log tailer."
 echo "  Configure: $API_DIR/cashstratum-notifier.env"
 echo "  Install service via: sudo ./post-install.sh"
+echo
+fi
+if [ "$CASHTOP_INSTALLED" = true ]; then
+echo -e "${GREEN}cashtop $CASHTOP_VERSION:${NC}"
+echo "  Terminal dashboard installed at $API_DIR/cashtop (post-install.sh links it onto PATH)."
+echo "  \`cashtop index\` can also run as a background service; see the cashtop README"
+echo "  (github.com/cashstratum/cashtop). No service is installed or enabled here."
 echo
 fi
 echo -e "${GREEN}Verified Features:${NC}"

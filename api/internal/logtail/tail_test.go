@@ -94,6 +94,7 @@ func TestTailer_Run_SurvivesRotation(t *testing.T) {
 
 	ch := make(chan string, 8)
 	tailer := New(path, func(line string) { ch <- line })
+	tailer.Drain = 200 * time.Millisecond
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -129,6 +130,62 @@ func TestTailer_Run_SurvivesRotation(t *testing.T) {
 	if want := "[2026-08-30 23:27:00.000] BLOCK ACCEPTED!"; lines[0] != want {
 		t.Fatalf("line = %q, want %q from the post-rotation file", lines[0], want)
 	}
+}
+
+// A renamed log keeps receiving lines on its old inode until the daemon
+// reopens it; every line on both files must arrive once, in order.
+func TestTailer_Run_DrainsOldInodeAfterRename(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "cashstratum.log")
+	if err := os.WriteFile(path, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ch := make(chan string, 32)
+	tailer := New(path, func(line string) { ch <- line })
+	tailer.Drain = 600 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go tailer.Run(ctx)
+	waitForHealthy(t, tailer, 2*time.Second)
+
+	old, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.Close()
+	write := func(f *os.File, line string) {
+		t.Helper()
+		if _, err := f.WriteString(line + "\n"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(old, "a1")
+	write(old, "a2")
+	waitForLines(t, ch, 2, 2*time.Second)
+
+	if err := os.Rename(path, path+".20261214"); err != nil {
+		t.Fatal(err)
+	}
+	// The daemon still holds the old fd for a while.
+	write(old, "a3")
+	time.Sleep(300 * time.Millisecond)
+	write(old, "a4")
+	nf, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nf.Close()
+	write(nf, "b1")
+	write(nf, "b2")
+
+	got := waitForLines(t, ch, 4, 5*time.Second)
+	want := []string{"a3", "a4", "b1", "b2"}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("lines = %v, want %v", got, want)
+		}
+	}
+	assertNoLineWithin(t, ch, 400*time.Millisecond)
 }
 
 // TestOpenFile_ReopenSameInodeSeeksToEOF_NoReplay exercises openFile()'s

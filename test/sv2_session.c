@@ -25,6 +25,12 @@
  * keeps the channel's floor in suggest_diff, where vardiff floors it. A d=
  * request, taken from user_identity in place of the V1 password, replaces
  * either floor as apply_password_diff() does and pins the session.
+ *
+ * Named workers. A share whose extension 0x0002 user_identity TLV names a
+ * worker is credited to "<user>.<name>" under the channel's own user, never
+ * another user's, and creates no user. At most 64 names per channel and 1024
+ * per user become workers; past either the channel's own worker is credited,
+ * and the cap is logged once. Vardiff stays the channel's.
  */
 #include "config.h"
 #include <stdarg.h>
@@ -45,6 +51,8 @@ static void require(bool condition, const char *message)
 
 /* The last "Dropped" line logged */
 static char dropped_line[512];
+/* Cap notices for extension 0x0002 named workers */
+static unsigned int channel_cap_logs, user_cap_logs;
 
 void logmsg(int loglevel, const char *fmt, ...)
 {
@@ -57,6 +65,10 @@ void logmsg(int loglevel, const char *fmt, ...)
 	va_end(ap);
 	if (!strncmp(buf, "Dropped", 7))
 		snprintf(dropped_line, sizeof(dropped_line), "%s", buf);
+	if (strstr(buf, "named over 64 workers"))
+		channel_cap_logs++;
+	if (strstr(buf, "named over 1024 workers"))
+		user_cap_logs++;
 }
 
 /* Linked in through unrelated paths, never reached by these tests. An SV2
@@ -484,6 +496,193 @@ static void check_pinned_vardiff(void)
 	require(client.diff > 5000 && set_instance_calls, "and so does a floored one");
 }
 
+/* A name is a worker of the channel's own user, whatever it looks like */
+static void check_named_mapping(void)
+{
+	stratum_instance_t *a, *b;
+	worker_instance_t *w, *spoof;
+	user_instance_t victim;
+	unsigned int users;
+
+	reset_world();
+	memset(&victim, 0, sizeof(victim));
+	snprintf(victim.username, sizeof(victim.username), "victim");
+	HASH_ADD_STR(sdata.user_instances, username, &victim);
+	users = HASH_COUNT(sdata.user_instances);
+	a = add_session(31);
+	b = add_session(32);
+
+	w = sv2_named_worker(&sdata, a, "rig7", true);
+	require(w != &worker && w->user_instance == &user, "named worker under the channel's user");
+	require(!strcmp(w->workername, "bchtest.rig7"), "named <user>.<name>");
+	require(sv2_named_worker(&sdata, a, "rig7", true) == w, "the same name, the same worker");
+	require(sv2_named_worker(&sdata, b, "rig7", true) == w, "shared by the user's channels");
+	require(sv2_named_worker(&sdata, a, NULL, true) == &worker &&
+		sv2_named_worker(&sdata, a, "", true) == &worker, "no name, the channel's worker");
+
+	/* Naming another user's worker only makes a worker of this user's */
+	spoof = sv2_named_worker(&sdata, a, "victim.rig1", true);
+	require(spoof->user_instance == &user && !strcmp(spoof->workername, "bchtest.victim.rig1"),
+		"another user's name stays under the channel's user");
+	spoof = sv2_named_worker(&sdata, a, "victim", true);
+	require(spoof->user_instance == &user && !strcmp(spoof->workername, "bchtest.victim"),
+		"a bare user name too");
+	require(!victim.worker_instances && HASH_COUNT(sdata.user_instances) == users,
+		"no other user touched or created");
+
+	/* A name equal to the channel's own worker is that worker */
+	require(sv2_named_worker(&sdata, a, "rig1", true) == &worker,
+		"the channel's own name, its own worker");
+
+	/* A bare cashaddr channel: the user is the canonical prefixed form, the
+	 * names keep the channel's own spelling of the account */
+	reset_world();
+	snprintf(user.username, sizeof(user.username), "bchreg:qqbare");
+	worker.workername = "qqbare.translator-proxy";
+	a = add_session(33);
+	w = sv2_named_worker(&sdata, a, "rig7", true);
+	require(w != &worker && w->user_instance == &user && !strcmp(w->workername, "qqbare.rig7"),
+		"a bare identity names <account>.<name> as the channel spells it");
+	require(sv2_named_worker(&sdata, a, "translator-proxy", true) == &worker,
+		"a bare identity's own name, its own worker");
+	worker.workername = "qqbare_rig1";
+	b = add_session(34);
+	w = sv2_named_worker(&sdata, b, "rig8", true);
+	require(!strcmp(w->workername, "qqbare.rig8"), "the account ends at a '_' as well");
+}
+
+/* 64 names per channel and 1024 per user, each cap logged once */
+static void check_named_caps(void)
+{
+	stratum_instance_t *ch[20], *last;
+	worker_instance_t *w;
+	char name[16];
+	int i, j, made = 0;
+
+	/* Workers the user already has, such as those restored from its stats
+	 * at startup, count against the user cap */
+	reset_world();
+	channel_cap_logs = user_cap_logs = 0;
+	ck_wlock(&sdata.instance_lock);
+	for (i = 0; i < 1000; i++) {
+		snprintf(name, sizeof(name), "bchtest.old%d", i);
+		__create_worker(&user, name);
+	}
+	ck_wunlock(&sdata.instance_lock);
+	last = add_session(61);
+	for (i = 0; i < 24; i++) {
+		snprintf(name, sizeof(name), "n%d", i);
+		require(sv2_named_worker(&sdata, last, name, true) != &worker,
+			"under the user cap with restored workers");
+	}
+	require(sv2_named_worker(&sdata, last, "n24", true) == &worker && user_cap_logs == 1,
+		"restored workers count against the user cap");
+	w = sv2_named_worker(&sdata, last, "old5", true);
+	require(w != &worker && !strcmp(w->workername, "bchtest.old5"),
+		"a restored worker is still credited");
+
+	reset_world();
+	channel_cap_logs = user_cap_logs = 0;
+	ch[0] = add_session(40);
+	for (i = 0; i < 64; i++) {
+		snprintf(name, sizeof(name), "c%d", i);
+		w = sv2_named_worker(&sdata, ch[0], name, true);
+		require(w != &worker, "under the channel cap");
+	}
+	require(ch[0]->sv2_nnamed == 64, "64 named on the channel");
+	for (i = 64; i < 70; i++) {
+		snprintf(name, sizeof(name), "c%d", i);
+		require(sv2_named_worker(&sdata, ch[0], name, true) == &worker,
+			"past 64 names, the channel's worker");
+	}
+	require(channel_cap_logs == 1, "the channel cap logged once");
+	w = sv2_named_worker(&sdata, ch[0], "c3", true);
+	require(w != &worker && !strcmp(w->workername, "bchtest.c3"),
+		"names from before the cap still credited");
+
+	/* Up to 1024 workers for the user, over 16 channels */
+	for (j = 1; j < 16; j++) {
+		ch[j] = add_session(40 + j);
+		for (i = 0; i < 64; i++) {
+			snprintf(name, sizeof(name), "u%d_%d", j, i);
+			require(sv2_named_worker(&sdata, ch[j], name, true) != &worker,
+				"under the user cap");
+		}
+	}
+	for (w = user.worker_instances; w; w = w->next)
+		made++;
+	require(made == 1024, "1024 workers for the user");
+	last = add_session(60);
+	for (i = 0; i < 3; i++) {
+		snprintf(name, sizeof(name), "new%d", i);
+		require(sv2_named_worker(&sdata, last, name, true) == &worker,
+			"past 1024 workers, the channel's worker");
+	}
+	require(user_cap_logs == 1, "the user cap logged once");
+	require(channel_cap_logs == 1, "no channel cap logged by the user cap");
+	/* An existing worker is still found by a channel with room */
+	w = sv2_named_worker(&sdata, last, "u3_7", true);
+	require(w != &worker && !strcmp(w->workername, "bchtest.u3_7"),
+		"existing workers still credited past the user cap");
+	made = 0;
+	for (w = user.worker_instances; w; w = w->next)
+		made++;
+	require(made == 1024, "no worker made past the user cap");
+}
+
+/* Shares credited to a named worker leave vardiff on the channel: the same
+ * retarget as without one, its own worker's mindiff, and a pin kept */
+static void check_named_vardiff(void)
+{
+	static workbase_t wb;
+	stratum_instance_t client;
+	worker_instance_t *named;
+	int64_t plain_diff;
+	int s;
+
+	vardiff_session(&client, 0, false, 64, 1e6);
+	plain_diff = client.diff;
+	require(plain_diff > 64, "an unnamed session varies");
+
+	for (int pinned = 0; pinned < 2; pinned++) {
+		reset_world();
+		memset(&wb, 0, sizeof(wb));
+		mutex_init(&sdata.uastats_lock);
+		wb.network_diff = 1e12;
+		sdata.current_workbase = &wb;
+		memset(&client, 0, sizeof(client));
+		client.sv2 = true;
+		client.id = 78;
+		client.sdata = &sdata;
+		client.user_instance = &user;
+		client.worker_instance = &worker;
+		strcpy(client.identity, "sv2:9:78");
+		sv2_session_floor(&client, pinned ? 5000 : 0, pinned);
+		client.diff = client.old_diff = client.start_diff = pinned ? 5000 : 64;
+		client.first_share.tv_sec = client.ldc.tv_sec = 1;
+		client.ssdc = 71;
+		client.dsps1 = client.dsps5 = 1e6;
+		named = sv2_named_worker(&sdata, &client, "rig7", true);
+		require(named != &worker, "a named worker");
+		/* A named worker's mindiff is no floor for the channel */
+		named->mindiff = 1000000000;
+		set_instance_calls = 0;
+		for (s = 0; s < 200; s++)
+			add_submit_worker(&client, named, client.start_diff, true, true);
+		require(named->shares == 200 * client.start_diff && named->dsps1 > 0,
+			"the named worker gets the shares");
+		require(!worker.shares && !worker.dsps1, "the channel's worker gets none");
+		require(user.shares == 200 * client.start_diff, "the user gets them all");
+		if (pinned)
+			require(client.pinned_diff && client.diff == 5000 && !set_instance_calls,
+				"a pinned channel keeps its pin");
+		else
+			require(client.diff == plain_diff && set_instance_calls,
+				"the channel retargets as it would unnamed");
+		free(client.sv2_named);
+	}
+}
+
 int main(void)
 {
 	check_connector_reason();
@@ -499,6 +698,9 @@ int main(void)
 	check_requested_diff();
 	check_session_pin();
 	check_pinned_vardiff();
+	check_named_mapping();
+	check_named_caps();
+	check_named_vardiff();
 	puts("sv2_session: all OK");
 	return 0;
 }

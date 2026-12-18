@@ -136,9 +136,11 @@ static bool case_is_consistent(const char *s)
  * Only (P2PKH, 20 bytes), (P2SH, 20 bytes) and (P2SH, 32 bytes) are
  * accepted, and the version byte's size bits must match the payload length.
  */
-bool cashaddr_decode_checked(const char *addr, const char *expected_prefix,
-			     uint8_t *hash, size_t *hash_len, bool *is_p2sh)
+bool cashaddr_decode_checked_ex(const char *addr, const char *expected_prefix,
+				uint8_t *hash, size_t *hash_len, bool *is_p2sh,
+				bool *unsupported)
 {
+    if (unsupported) *unsupported = false;
     if (!addr || !expected_prefix || !hash || !hash_len || !is_p2sh) return false;
 
     /* Reject mixed-case input before doing anything else */
@@ -292,6 +294,7 @@ bool cashaddr_decode_checked(const char *addr, const char *expected_prefix,
     } else {
         LOGDEBUG("Unsupported CashAddr: type %u, size bits %u, %zu byte hash",
                  type, size_bits, payload_hash_len);
+        if (unsupported) *unsupported = true;
         return false;
     }
 
@@ -304,6 +307,12 @@ bool cashaddr_decode_checked(const char *addr, const char *expected_prefix,
              *is_p2sh ? "true" : "false");
 
     return true;
+}
+
+bool cashaddr_decode_checked(const char *addr, const char *expected_prefix,
+			     uint8_t *hash, size_t *hash_len, bool *is_p2sh)
+{
+    return cashaddr_decode_checked_ex(addr, expected_prefix, hash, hash_len, is_p2sh, NULL);
 }
 
 /* cashaddr_decode_checked() against the mainnet "bitcoincash" prefix. */

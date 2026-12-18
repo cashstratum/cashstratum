@@ -2,9 +2,11 @@ AM_CPPFLAGS = -I$(top_srcdir)/src -I$(top_builddir)
 LDADD = $(top_builddir)/src/libckpool.a
 
 check_PROGRAMS = sha256 cashaddr addrclassify cbfinal cbscriptsig merklebranch nodecompat reject_stats \
-	password_diff v1_hostile base64 proxy_notify version_mask printable
+	password_diff v1_hostile base64 proxy_notify version_mask conf_secret log_exit ntime_window printable \
+	proxy_vmask
 TESTS = sha256 cashaddr addrclassify cbfinal cbscriptsig merklebranch nodecompat reject_stats \
-	password_diff v1_hostile base64 proxy_notify version_mask printable
+	password_diff v1_hostile base64 proxy_notify version_mask conf_secret log_exit ntime_window printable \
+	proxy_vmask
 
 # A config test (-T) refuses an unsafe existing socket directory, as a real
 # start does, and creates nothing.
@@ -13,12 +15,28 @@ TESTS += socket_dir.sh
 
 sha256_SOURCES = sha256.c
 
+# A message logged right before exit() reaches the log file. log_exit.c
+# includes src/ckpool.c for its logging code; the daemon's entry point and
+# what only it uses are discarded when linking.
+log_exit_SOURCES = log_exit.c
+log_exit_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/ipc/mining
+log_exit_CFLAGS = $(AM_CFLAGS) $(CFLAGS) -ffunction-sections -fdata-sections
+log_exit_LDFLAGS = -Wl,--gc-sections
+
 # Client strings stored or logged as text keep printable ASCII only.
 printable_SOURCES = printable.c
 base64_SOURCES = base64.c
 
 # version_mask config parsing: short hex, case, and rejection of bad input.
 version_mask_SOURCES = version_mask.c
+
+# Credential-bearing configuration keys are recognised so their values stay out
+# of the debug log.
+conf_secret_SOURCES = conf_secret.c
+
+# The forward ntime window: the fixed roll, the node's maxtime cap and a node
+# that allows no roll. Header only, shared by the V1 and V2 share checks.
+ntime_window_SOURCES = ntime_window.c
 
 # Upstream work: hex checks on notify and subscribe, and each upstream's
 # notify cap. proxy_notify.c includes src/generator.c; the yyjson sources are
@@ -45,6 +63,15 @@ password_diff_SOURCES = password_diff.c
 password_diff_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/ipc/mining
 password_diff_CFLAGS = $(AM_CFLAGS) $(CFLAGS) -ffunction-sections -fdata-sections
 password_diff_LDFLAGS = -Wl,--gc-sections
+
+# Version rolling in proxy mode: the configure reply offers the upstream's
+# grant, submits are checked against the bound subproxy's grant, and a grant
+# change is pushed to miners that negotiated version rolling. proxy_vmask.c
+# includes src/stratifier.c, as v1_hostile does.
+proxy_vmask_SOURCES = proxy_vmask.c $(top_srcdir)/src/yyjson.c $(top_srcdir)/src/yyjson_util.c
+proxy_vmask_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/ipc/mining
+proxy_vmask_CFLAGS = $(AM_CFLAGS) $(CFLAGS) -ffunction-sections -fdata-sections
+proxy_vmask_LDFLAGS = -Wl,--gc-sections
 
 # Stratum V1 hostile input: malformed and abusive frames fed to the method
 # dispatcher and the subscribe, authorise and submit parsers in

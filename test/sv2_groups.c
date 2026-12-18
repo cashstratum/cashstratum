@@ -35,8 +35,16 @@ static int64_t expected_client;
 static uint32_t expected_request;
 static void *queued_share;
 static double accounted_diff;
+/* The worker name the last accounted share named, "(channel)" for none */
+static char accounted_worker[64];
+static unsigned int accounted_calls;
 static uint64_t acknowledged_diff;
 static bool custom_test;
+static uint32_t test_node_maxtime;
+/* A custom-job share past maxtime that still solves a block */
+static bool test_custom_solve;
+static unsigned int custom_blocks, share_errors;
+static char share_error_code[64];
 static unsigned int token_pins, token_unpins;
 static bool sv2_lock_held(void);
 static unsigned int custom_successes;
@@ -105,6 +113,15 @@ void connector_sv2_send_plain(int64_t client_id, uint8_t *plain, size_t plainlen
 	}
 	if (frame.msg_type == SV2_MSG_OPEN_MINING_CHANNEL_ERROR) {
 		open_errors++;
+		free(plain);
+		return;
+	}
+	if (frame.msg_type == SV2_MSG_SUBMIT_SHARES_ERROR) {
+		struct sv2_submit_shares_error serr;
+
+		require(sv2_decode_submit_shares_error(p, end - p, &serr), "decode share error");
+		snprintf(share_error_code, sizeof(share_error_code), "%s", serr.error_code);
+		share_errors++;
 		free(plain);
 		return;
 	}
@@ -407,6 +424,212 @@ static void check_job_targets(bool extended)
 	sv2_strat_drop_all();
 }
 
+/* A TLV, type and length little endian */
+static size_t put_tlv(uint8_t *buf, uint16_t ext, uint8_t field, const void *val, size_t vlen)
+{
+	buf[0] = ext & 0xff;
+	buf[1] = ext >> 8;
+	buf[2] = field;
+	buf[3] = vlen & 0xff;
+	buf[4] = (vlen >> 8) & 0xff;
+	memcpy(buf + 5, val, vlen);
+	return 5 + vlen;
+}
+
+/* RequestExtensions on the connection under test; true if 0x0002 is in a
+ * Success answer */
+static bool request_extensions(const uint16_t *exts, uint16_t count)
+{
+	struct sv2_request_extensions req = {0};
+	struct sv2_request_extensions_success ok;
+	uint8_t payload[64], *frame, *reply;
+	size_t len, framelen, replylen;
+	struct sv2_frame header;
+	bool granted = false;
+	unsigned int i;
+
+	req.request_id = 5;
+	req.count = count;
+	memcpy(req.extensions, exts, count * sizeof(uint16_t));
+	require(sv2_encode_request_extensions(payload, sizeof(payload), &len, &req),
+		"encode RequestExtensions");
+	require(sv2_build_frame(SV2_EXT_NEGOTIATION, SV2_MSG_REQUEST_EXTENSIONS, payload, len,
+				&frame, &framelen), "RequestExtensions frame");
+	reply = sv2_strat_handle_frame(expected_client, frame, framelen, &replylen);
+	require(reply && sv2_decode_header(reply, replylen, &header) &&
+		header.extension_type == SV2_EXT_NEGOTIATION, "RequestExtensions answered");
+	if (header.msg_type == SV2_MSG_REQUEST_EXTENSIONS_SUCCESS) {
+		require(sv2_decode_request_extensions_success(reply + SV2_FRAME_HEADER_LEN,
+							      header.msg_length, &ok), "decode Success");
+		for (i = 0; i < ok.count; i++)
+			granted |= ok.extensions[i] == SV2_EXT_WORKER_HASHRATE;
+	}
+	free(reply);
+	free(frame);
+	return granted;
+}
+
+/* Submit an extended share for job 1 with tlv appended. Returns the code of
+ * an immediate SubmitShares.Error, or "" once the share was queued and
+ * accounted, with the worker it named in accounted_worker. */
+static const char *submit_tlv(struct sv2_channel *ch, const uint8_t *tlv, size_t tlvlen)
+{
+	static struct sv2_submit_shares_error err;
+	struct sv2_submit_shares_extended sub = {0};
+	uint8_t payload[256], *frame, *reply;
+	size_t len, framelen, replylen;
+	struct sv2_frame header;
+	static uint32_t seq;
+
+	sub.base.channel_id = ch->channel_id;
+	sub.base.sequence_number = ++seq;
+	sub.base.job_id = 1;
+	sub.base.version = 0x20000000;
+	sub.extranonce_len = ch->extranonce_size;
+	require(sv2_encode_submit_shares_extended(payload, sizeof(payload), &len, &sub),
+		"encode share");
+	require(len + tlvlen <= sizeof(payload), "share fits");
+	memcpy(payload + len, tlv, tlvlen);
+	require(sv2_build_frame(0, SV2_MSG_SUBMIT_SHARES_EXTENDED, payload, len + tlvlen,
+				&frame, &framelen), "share frame");
+	accounted_calls = 0;
+	accounted_worker[0] = '\0';
+	reply = sv2_strat_handle_frame(expected_client, frame, framelen, &replylen);
+	free(frame);
+	if (reply) {
+		require(!queued_share, "a rejected share is not queued");
+		require(sv2_decode_header(reply, replylen, &header) &&
+			header.msg_type == SV2_MSG_SUBMIT_SHARES_ERROR &&
+			sv2_decode_submit_shares_error(reply + SV2_FRAME_HEADER_LEN,
+						       header.msg_length, &err), "SubmitShares.Error");
+		free(reply);
+		return err.error_code;
+	}
+	require(queued_share != NULL, "share queued");
+	sv2_strat_process_share_job(queued_share);
+	queued_share = NULL;
+	flush_success_batch(ch);
+	require(accounted_calls == 1, "share accounted once");
+	return "";
+}
+
+/* The worker an accepted share was credited to, or an error code */
+static const char *tlv_result(struct sv2_channel *ch, const uint8_t *tlv, size_t tlvlen)
+{
+	const char *code = submit_tlv(ch, tlv, tlvlen);
+
+	return code[0] ? code : accounted_worker;
+}
+
+/*
+ * Extension 0x0002: once negotiated, a user_identity TLV after the fields of
+ * a SubmitSharesExtended names the worker its share is credited to. Before,
+ * or on a connection that never asked, every trailing byte is ignored.
+ */
+static void check_worker_tlv(void)
+{
+	const uint16_t want2[1] = { SV2_EXT_WORKER_HASHRATE };
+	const uint16_t other[1] = { 0x4c54 };
+	struct sv2_custom_job *dead = NULL;
+	char long_name[40], max_name[33];
+	uint8_t tlv[128];
+	struct sv2_channel *ch;
+	struct sv2_client *c;
+	size_t n;
+
+	ckpool.nonce1length = 4;
+	ckpool.nonce2length = 8;
+	check_connection(3, true);
+	ch = channel_find_ref(3, SV2_FIRST_CHANNEL_ID);
+	require(ch && !ch->standard, "extended channel for TLV shares");
+	mutex_lock(&sv2_lock);
+	channel_note_job_locked(ch, 1, 1000, false, NULL, 0x20000000, false, &dead);
+	mutex_unlock(&sv2_lock);
+	memset(long_name, 'a', sizeof(long_name));
+	memset(max_name, 'm', 32);
+	max_name[32] = '\0';
+
+	/* Not negotiated: the TLV is ignored, even one that would be rejected */
+	n = put_tlv(tlv, SV2_EXT_WORKER_HASHRATE, SV2_TLV_USER_IDENTITY, "rig7", 4);
+	require(!strcmp(tlv_result(ch, tlv, n), "(channel)"), "unnegotiated TLV ignored");
+	n = put_tlv(tlv, SV2_EXT_WORKER_HASHRATE, SV2_TLV_USER_IDENTITY, long_name, 40);
+	require(!strcmp(tlv_result(ch, tlv, n), "(channel)"), "unnegotiated long TLV ignored");
+	require(!strcmp(tlv_result(ch, (const uint8_t *)"\x02", 1), "(channel)"),
+		"unnegotiated trailing byte ignored");
+
+	/* Another extension alone is refused, as before */
+	require(!request_extensions(other, 1), "unknown extension not granted");
+	n = put_tlv(tlv, SV2_EXT_WORKER_HASHRATE, SV2_TLV_USER_IDENTITY, "rig7", 4);
+	require(!strcmp(tlv_result(ch, tlv, n), "(channel)"), "still ignored after a refusal");
+
+	require(request_extensions(want2, 1), "0x0002 granted");
+	c = client_get(3, false);
+	require(c && c->worker_names, "connection notes 0x0002");
+	client_put(c);
+
+	/* The name reaches the stratifier, which credits it under the user */
+	n = put_tlv(tlv, SV2_EXT_WORKER_HASHRATE, SV2_TLV_USER_IDENTITY, "rig7", 4);
+	require(!strcmp(tlv_result(ch, tlv, n), "rig7"), "named worker credited");
+	require(!strcmp(tlv_result(ch, NULL, 0), "(channel)"), "no TLV, channel worker");
+	n = put_tlv(tlv, SV2_EXT_WORKER_HASHRATE, SV2_TLV_USER_IDENTITY, "", 0);
+	require(!strcmp(tlv_result(ch, tlv, n), "(channel)"), "empty name, channel worker");
+	n = put_tlv(tlv, SV2_EXT_WORKER_HASHRATE, SV2_TLV_USER_IDENTITY, max_name, 32);
+	require(!strcmp(tlv_result(ch, tlv, n), max_name), "32 byte name credited");
+
+	/* Unknown types are skipped; the first user_identity is used */
+	n = put_tlv(tlv, 0x0003, 0x01, "zz", 2);
+	n += put_tlv(tlv + n, SV2_EXT_WORKER_HASHRATE, 0x02, "other field", 11);
+	n += put_tlv(tlv + n, SV2_EXT_WORKER_HASHRATE, SV2_TLV_USER_IDENTITY, "rig8", 4);
+	n += put_tlv(tlv + n, SV2_EXT_WORKER_HASHRATE, SV2_TLV_USER_IDENTITY, "rig9", 4);
+	require(!strcmp(tlv_result(ch, tlv, n), "rig8"), "unknown TLVs skipped, first name used");
+	n = put_tlv(tlv, 0x0003, 0x01, long_name, 40);
+	require(!strcmp(tlv_result(ch, tlv, n), "(channel)"), "long unknown TLV skipped");
+
+	/* A difficulty token is removed and requests nothing */
+	n = put_tlv(tlv, SV2_EXT_WORKER_HASHRATE, SV2_TLV_USER_IDENTITY, "rig9+d=5000", 11);
+	require(!strcmp(tlv_result(ch, tlv, n), "rig9"), "+d= removed from the name");
+	n = put_tlv(tlv, SV2_EXT_WORKER_HASHRATE, SV2_TLV_USER_IDENTITY, "+d=5000", 7);
+	require(!strcmp(tlv_result(ch, tlv, n), "(channel)"), "name of only +d=, channel worker");
+
+	/* Rejected messages */
+	n = put_tlv(tlv, SV2_EXT_WORKER_HASHRATE, SV2_TLV_USER_IDENTITY, long_name, 33);
+	require(!strcmp(tlv_result(ch, tlv, n), "invalid-user-identity"), "33 bytes rejected");
+	n = put_tlv(tlv, SV2_EXT_WORKER_HASHRATE, SV2_TLV_USER_IDENTITY, "ri\tg", 4);
+	require(!strcmp(tlv_result(ch, tlv, n), "invalid-user-identity"), "control byte rejected");
+	n = put_tlv(tlv, SV2_EXT_WORKER_HASHRATE, SV2_TLV_USER_IDENTITY, "ri\x7fg", 4);
+	require(!strcmp(tlv_result(ch, tlv, n), "invalid-user-identity"), "DEL rejected");
+	n = put_tlv(tlv, SV2_EXT_WORKER_HASHRATE, SV2_TLV_USER_IDENTITY, "ri\xc3\xb6g", 5);
+	require(!strcmp(tlv_result(ch, tlv, n), "invalid-user-identity"), "non-ASCII rejected");
+	n = put_tlv(tlv, SV2_EXT_WORKER_HASHRATE, SV2_TLV_USER_IDENTITY, "_rig", 4);
+	require(!strcmp(tlv_result(ch, tlv, n), "invalid-user-identity"),
+		"name V1 refuses rejected");
+	n = put_tlv(tlv, SV2_EXT_WORKER_HASHRATE, SV2_TLV_USER_IDENTITY, "a/b", 3);
+	require(!strcmp(tlv_result(ch, tlv, n), "invalid-user-identity"), "'/' rejected");
+	n = put_tlv(tlv, SV2_EXT_WORKER_HASHRATE, SV2_TLV_USER_IDENTITY, "+d=5.rig", 8);
+	require(!strcmp(tlv_result(ch, tlv, n), "invalid-user-identity"),
+		"name left starting with '.' rejected");
+	n = put_tlv(tlv, SV2_EXT_WORKER_HASHRATE, SV2_TLV_USER_IDENTITY, "rig7", 4);
+	require(!strcmp(tlv_result(ch, tlv, n - 1), "invalid-user-identity"),
+		"value cut short rejected");
+	require(!strcmp(tlv_result(ch, tlv, 3), "invalid-user-identity"), "header cut short rejected");
+	n += put_tlv(tlv + n, SV2_EXT_WORKER_HASHRATE, SV2_TLV_USER_IDENTITY, long_name, 33);
+	require(!strcmp(tlv_result(ch, tlv, n), "invalid-user-identity"),
+		"any invalid user_identity rejects the message");
+	/* The spec's example reads its type and length big endian; on the
+	 * little endian wire that is extension 0x0200 with a 2560 byte value */
+	require(!strcmp(tlv_result(ch, (const uint8_t *)"\x00\x02\x01\x00\x0aWorker_001", 15),
+			"invalid-user-identity"), "type and length are little endian");
+
+	/* Asking again without 0x0002 withdraws it */
+	require(!request_extensions(other, 1), "0x0002 not asked for again");
+	n = put_tlv(tlv, SV2_EXT_WORKER_HASHRATE, SV2_TLV_USER_IDENTITY, long_name, 40);
+	require(!strcmp(tlv_result(ch, tlv, n), "(channel)"), "ignored once withdrawn");
+
+	channel_put(ch);
+	free_dead_custom_jobs(dead);
+	sv2_strat_drop_all();
+}
+
 static void check_custom_request(struct sv2_set_custom_mining_job *req, bool accept)
 {
 	uint8_t payload[65536], *frame, *reply;
@@ -424,6 +647,135 @@ static void check_custom_request(struct sv2_set_custom_mining_job *req, bool acc
 			custom_successes == before, "custom rejected");
 	free(frame);
 	free(reply);
+}
+
+/* Whether a custom-job share at ntime is credited: inside the hard window
+ * validate_custom_share() applies and not past the node's maxtime */
+static bool custom_ntime_ok(struct sv2_channel *ch, uint32_t ntime)
+{
+	uint8_t zeros[12] = {0}, hash[32];
+	char error[64] = "";
+	double diff;
+	bool ok;
+
+	ok = validate_custom_share(ch->custom, zeros, 4, zeros, 8, ntime, 0,
+				   ch->custom->version, hash, &diff, error, sizeof(error));
+	require(ok || !strcmp(error, "invalid-ntime"), "only the ntime window rejects");
+	return ok && custom_ntime_creditable(ch->custom, ntime);
+}
+
+/* Submit one extended share at ntime on the channel's custom job and run it */
+static void run_custom_share(struct sv2_channel *ch, uint32_t ntime)
+{
+	struct sv2_submit_shares_extended sub = {0};
+	uint8_t payload[128];
+	size_t len;
+
+	sub.base.channel_id = ch->channel_id;
+	sub.base.sequence_number = 77;
+	sub.base.job_id = ch->active_job_id;
+	sub.base.version = ch->custom->version;
+	sub.base.ntime = ntime;
+	sub.extranonce_len = ch->extranonce_size;
+	require(sv2_encode_submit_shares_extended(payload, sizeof(payload), &len, &sub),
+		"encode custom share past maxtime");
+	send_request(SV2_MSG_SUBMIT_SHARES_EXTENDED, payload, len, false);
+	require(queued_share != NULL, "custom share past maxtime queued");
+	sv2_strat_process_share_job(queued_share);
+	queued_share = NULL;
+}
+
+/* The node's maxtime caps both the job's min_ntime and every share's ntime;
+ * without one the fixed roll of 600 s past min_ntime applies. */
+static void check_custom_ntime_window(struct sv2_channel *ch,
+				      struct sv2_set_custom_mining_job *req)
+{
+	uint32_t now = time(NULL);
+
+	/* No maxtime: min_ntime + NTIME_ROLL_MAX (600 s), no further */
+	require(NTIME_ROLL_MAX == 600, "fallback roll is 600 s");
+	test_node_maxtime = 0;
+	req->min_ntime = now - 10;
+	check_custom_request(req, true);
+	require(ch->custom->maxtime == 0, "no maxtime recorded on the job");
+	require(custom_ntime_ok(ch, now - 10), "fallback accepts min_ntime");
+	require(custom_ntime_ok(ch, now - 10 + NTIME_ROLL_MAX), "fallback accepts the full roll");
+	require(!custom_ntime_ok(ch, now - 10 + NTIME_ROLL_MAX + 1), "fallback rejects past the roll");
+	require(!custom_ntime_ok(ch, now - 11), "fallback rejects before min_ntime");
+
+	/* maxtime 300s ahead: a job may start at it but not after it */
+	test_node_maxtime = now + 300;
+	req->min_ntime = now + 301;
+	check_custom_request(req, false);
+	req->min_ntime = now + 300;
+	check_custom_request(req, true);
+	require(ch->custom->maxtime == now + 300, "maxtime recorded on the job");
+	require(custom_ntime_ok(ch, now + 300), "accepts min_ntime at maxtime");
+	require(!custom_ntime_ok(ch, now + 301), "rejects one past maxtime");
+
+	/* Shares roll up to maxtime and are rejected one second past it */
+	req->min_ntime = now - 10;
+	check_custom_request(req, true);
+	require(custom_ntime_ok(ch, now - 10), "accepts unrolled ntime under maxtime");
+	require(custom_ntime_ok(ch, now + 300), "accepts ntime at maxtime");
+	require(!custom_ntime_ok(ch, now + 301), "rejects ntime past maxtime");
+	require(!custom_ntime_ok(ch, now - 10 + NTIME_ROLL_MAX), "maxtime tightens the fixed roll");
+
+	/* Past maxtime a share is never credited (the account stub aborts if
+	 * called), but a block it solves is still submitted */
+	{
+		unsigned int blocks = custom_blocks, errors = share_errors;
+
+		test_custom_solve = true;
+		run_custom_share(ch, now + 301);
+		require(custom_blocks == blocks + 1, "block solved past maxtime is still submitted");
+		require(share_errors == errors + 1 && !strcmp(share_error_code, "invalid-ntime"),
+			"and the share is refused as invalid-ntime");
+		test_custom_solve = false;
+		run_custom_share(ch, now + 301);
+		require(custom_blocks == blocks + 1, "no block without a solve");
+		require(share_errors == errors + 2 && !strcmp(share_error_code, "invalid-ntime"),
+			"share past maxtime refused");
+	}
+
+	/* A later template's maxtime extends an existing job's window */
+	test_node_maxtime = now + 600;
+	require(custom_ntime_ok(ch, now + 600), "newer node maxtime applies to an older job");
+	require(!custom_ntime_ok(ch, now + 601), "and still caps it");
+	test_node_maxtime = 0;
+	require(custom_ntime_ok(ch, now + 300), "job keeps its own maxtime");
+	require(!custom_ntime_ok(ch, now + 301), "job's own maxtime still caps it");
+
+	/* A maxtime further out than the fixed roll is still the node's limit */
+	test_node_maxtime = now + 1000;
+	req->min_ntime = now - 10;
+	check_custom_request(req, true);
+	require(custom_ntime_ok(ch, now - 10 + NTIME_ROLL_MAX + 1),
+		"a far maxtime reaches past the fixed roll");
+	require(custom_ntime_ok(ch, now + 1000), "accepts ntime at a far maxtime");
+	require(!custom_ntime_ok(ch, now + 1001), "rejects one past a far maxtime");
+
+	/* No maxtime: a share past the 600 s credit roll is refused, but a block
+	 * it solves is still submitted inside NTIME_SOLVE_MAX */
+	test_node_maxtime = 0;
+	req->min_ntime = now - 10;
+	check_custom_request(req, true);
+	{
+		unsigned int blocks = custom_blocks, errors = share_errors;
+
+		test_custom_solve = true;
+		run_custom_share(ch, now - 10 + NTIME_ROLL_MAX + 1);
+		require(custom_blocks == blocks + 1, "block solved past the credit roll is submitted");
+		require(share_errors == errors + 1 && !strcmp(share_error_code, "invalid-ntime"),
+			"and its share is refused as invalid-ntime");
+		run_custom_share(ch, now - 10 + NTIME_SOLVE_MAX);
+		require(custom_blocks == blocks + 2, "block solved at the solve roll is submitted");
+		run_custom_share(ch, now - 10 + NTIME_SOLVE_MAX + 1);
+		require(custom_blocks == blocks + 2, "no block past the solve roll");
+		require(share_errors == errors + 3 && !strcmp(share_error_code, "invalid-ntime"),
+			"and that share is refused as invalid-ntime");
+		test_custom_solve = false;
+	}
 }
 
 static void check_custom_validation(void)
@@ -502,6 +854,7 @@ static void check_custom_validation(void)
 	check_custom_request(&req, false);
 	req.min_ntime = time(NULL) + 7201;
 	check_custom_request(&req, false);
+	check_custom_ntime_window(ch, &req);
 	req.min_ntime = time(NULL);
 	req.nbits++;
 	check_custom_request(&req, false);
@@ -1887,6 +2240,7 @@ int main(void)
 	}
 	check_job_targets(false);
 	check_job_targets(true);
+	check_worker_tlv();
 	check_custom_validation();
 	check_admission_limits();
 	check_source_limits();
@@ -1925,7 +2279,8 @@ bool stratifier_sv2_account_share(int64_t __maybe_unused instance_id, int64_t __
 				  const unsigned char __maybe_unused hash[32], double __maybe_unused sdiff,
 				  double __maybe_unused job_diff,
 				  char __maybe_unused *errbuf, size_t __maybe_unused errbufsz,
-				  bool __maybe_unused *network_diff_met)
+				  bool __maybe_unused *network_diff_met,
+				  const char __maybe_unused *worker_name)
 {
 	require(false, "unexpected stratifier_sv2_account_share");
 	return 0;
@@ -1940,16 +2295,26 @@ void stratifier_sv2_set_diff(int64_t __maybe_unused instance_id, double __maybe_
 bool stratifier_sv2_submit_block_bin(const unsigned char __maybe_unused *block, size_t __maybe_unused block_len,
 				     int64_t __maybe_unused instance_id, const char __maybe_unused *workername_opt)
 {
-	require(false, "unexpected stratifier_sv2_submit_block_bin");
-	return 0;
+	require(test_custom_solve, "unexpected stratifier_sv2_submit_block_bin");
+	custom_blocks++;
+	return true;
+}
+
+bool stratifier_sv2_custom_solve(int64_t __maybe_unused workbase_id, double __maybe_unused sdiff)
+{
+	return test_custom_solve;
 }
 
 bool stratifier_sv2_submit_share(int64_t __maybe_unused instance_id, int64_t __maybe_unused workbase_id,
 				 uint32_t __maybe_unused ntime, uint32_t __maybe_unused nonce, uint32_t __maybe_unused version,
 				 const char __maybe_unused *nonce2hex, double __maybe_unused job_diff,
-				 char __maybe_unused *errbuf, size_t __maybe_unused errbufsz, double __maybe_unused *sdiff_out)
+				 char __maybe_unused *errbuf, size_t __maybe_unused errbufsz, double __maybe_unused *sdiff_out,
+				 const char *worker_name)
 {
 	accounted_diff = job_diff;
+	accounted_calls++;
+	snprintf(accounted_worker, sizeof(accounted_worker), "%s",
+		 worker_name ? worker_name : "(channel)");
 	return true;
 }
 
@@ -1977,8 +2342,10 @@ bool sv2_jd_rebuild_solved_block(const uint8_t __maybe_unused *token, uint8_t __
 				 uint32_t __maybe_unused nbits, const uint8_t __maybe_unused prev_hash[32],
 				 uint8_t __maybe_unused **block_out, size_t __maybe_unused *block_len)
 {
-	require(false, "unexpected sv2_jd_rebuild_solved_block");
-	return 0;
+	require(test_custom_solve, "unexpected sv2_jd_rebuild_solved_block");
+	*block_out = ckzalloc(1);
+	*block_len = 1;
+	return true;
 }
 
 bool sv2_jd_token_is_declared(const uint8_t __maybe_unused *token, uint8_t __maybe_unused token_len)
@@ -1992,6 +2359,11 @@ bool sv2_jd_token_outputs_fund_payout(const uint8_t __maybe_unused *token, uint8
 	return custom_test;
 }
 
+
+uint32_t stratifier_sv2_node_maxtime(void)
+{
+	return test_node_maxtime;
+}
 
 bool stratifier_sv2_custom_tip(uint8_t __maybe_unused prev[32], uint32_t __maybe_unused *nbits,
 				uint32_t __maybe_unused *mintime, int __maybe_unused *height,

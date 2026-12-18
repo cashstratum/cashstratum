@@ -7,6 +7,128 @@ says so rather than implying one.
 
 ---
 
+## 1.11.0 — 2026-12-18
+
+- **Proxy mode now forwards version rolling to its upstream.** Proxy mode (`-p`, `-u`, or a binary
+  named `csproxy`) negotiates BIP310 version rolling with each upstream: it sends `mining.configure`
+  before subscribing and keeps the granted mask, limited to the local `version_mask`. A refusal, an
+  error, `true` without a mask, or no answer within 5 s leaves that upstream without rolling. An
+  upstream that never answers is not offered it again when that proxy reconnects, nor is one that
+  loses the connection during the offer twice in a row, so the wait is not repeated on every
+  reconnect.
+  Miners get only the granted bits (the bound upstream's grant, or before subscribe the grant common
+  to every live upstream); `version-rolling` is false when nothing is granted. A miner bound to an
+  upstream with a different grant is told with `mining.set_version_mask`. Submits are checked against
+  the bound upstream's current grant, configured or not; out-of-grant bits are rejected as an invalid
+  version mask before any credit. In-grant shares go upstream with the miner's bits as the sixth
+  `mining.submit` parameter. Before this, they went without them, so the upstream hashed different
+  work than the share credited locally. An upstream `mining.set_version_mask`, or a reconnect with a
+  different grant, is relayed to miners that negotiated rolling. A share whose bits fall outside the
+  grant at forward time is dropped and logged, never sent without them. Shares credited locally
+  equal shares the upstream accepted outside a grant change; a share in flight when the upstream
+  narrows the grant is credited locally and then dropped, and the drop is logged. Pool, node (`-N`),
+  passthrough (`-P`) and redirector (`-R`) modes are unchanged. Evidence: unit tests (`proxy_notify`,
+  new `proxy_vmask`) and a new end-to-end harness, `testing/proxy_vrolling_e2e.py` (fake SV1
+  upstream, daemon in proxy mode, raw-socket rolling miner). Before the fix one scenario credited 5
+  shares locally while the upstream accepted 2; after it the counts match. Not observed on a
+  production deployment.
+
+- **cashtop moved to its own repository.** The terminal dashboard now lives at
+  `github.com/cashstratum/cashtop` (2.0.0) and also supports upstream CKPool. It is no longer built
+  from `api/`; `install-cashstratum.sh` downloads the pinned release (`CASHTOP_VERSION`, default
+  2.0.0), checks it against the release's `checksums.txt`, and only warns if the download fails.
+  The Charm dependencies left the API's vendor tree with it.
+- **The API survives rename-based log rotation.** `/find-block`, `/grep`, `/tail` and `/stats` read
+  the live log plus its rotated copies (`cashstratum.log.YYYYMMDD[.N][.gz]`), and the block
+  notifier keeps reading the renamed file until the pool reopens its log, so no event written
+  across a rotation is lost. The round index resumes from the rotated copy after a restart,
+  including one that happens mid-rotation. Covered by unit tests over plain and gzipped rotated
+  sets; not yet observed on a production rotation.
+
+- **Credentials no longer appear in the `-l 7` configuration log.** At log level 7 the daemon logs
+  every configuration entry it reads, and that included the node RPC password (`Json found entry
+  pass: ...`), which operators then pasted into public issues. The values of `pass`, `auth` and
+  any key naming a password, secret, token or private/`_key` value (such as `sv2_static_key`) are
+  now logged as `<redacted>`; every other entry logs as before. Two other log lines that could print
+  a password no longer do: the node authentication failure now names only the user, and the
+  user-proxy debug line no longer prints the worker password. Covered by a unit test and a check
+  in the regtest e2e that the RPC password never appears in the daemon's level 7 output.
+- **The SV2 interop test no longer fails at random.** It read the responder's URL file before the
+  backgrounded responder had created it, and under `set -e` the failed read ended the test. The file
+  is now created first. Test harness only; no daemon change.
+- **The reason for a refused start is always in the log.** When the pool stopped at startup (for
+  example on an invalid `pooladdress` with `poolfee_strict` on), the line naming the problem could
+  be missing from the log file, because the process could exit before its log writer caught up.
+  On exit the pool now waits until queued log lines are written to the log file and the console,
+  for at most two seconds each, so a stuck log writer cannot hold the exit up for long. The new
+  `log_exit` unit test holds the log writer back and checks the fatal line still lands; it fails
+  on the previous code.
+- **A daemonised start (`-D`) writes its log file.** The threads that write the log were
+  started before `-D` forked, and a forked process doesn't get copies of its parent's threads. So
+  the daemon kept running, but its log file stayed empty. They now start after the fork, in the
+  process that keeps running. Lines logged before the fork go straight to the log file. Startup
+  errors found before the fork, such as a bad config or an instance that is already running, still
+  print on the terminal. Regtest scenario 25 checks this:
+  `./testing/regtest-e2e.sh --daemonise-only` runs it alone, without a node.
+- **`SV2 mining listen enabled on <host:port>` now reaches the log file.** It was logged while the
+  config was being parsed, before the log file was open, so it only appeared on the console. It is
+  now logged once the log file is open. A config test (`-T`) still shows the
+  `Configured serverurl[N]: ... (SV2 mining)` line. The SV2 regtest check now requires the line
+  in the log file.
+- A valid CashAddr of an address type the pool cannot pay (e.g. a 32-byte P2PKH or a token-aware address) is still refused, but the miner is now told the address type is unsupported instead of "bad checksum or wrong network", and the daemon log says the same on Stratum V1 and V2.
+- **Shares respect the node's `maxtime`, and the ntime roll is capped at 600 seconds.** A miner may
+  roll a block's timestamp forward, and the pool allowed up to 7000 seconds past the job's time.
+  That fits the node's current two-hour future limit, but the Bitcoin Cash network upgrade planned
+  for May 2027 cuts the limit to 12 minutes, and a block stamped later than that is rejected,
+  losing its reward. A node that knows its limit reports it in `getblocktemplate` as `maxtime`.
+  The pool now reads it and stops crediting shares past it, on Stratum V1 and on SV2 standard,
+  extended and custom jobs, so miners learn not to roll that far. It also refuses an SV2 custom job
+  whose start time is past `maxtime`. The cap is the newest `maxtime` the node has reported, so an
+  older job isn't held to a limit the node has since moved past. When the node reports `maxtime`
+  and lists no `time` in `mutable`, shares must keep the job's time. A `maxtime` further out than
+  600 seconds is still the node's limit and is honoured.
+  When the node reports no `maxtime`, the roll is now capped at a fixed 600 seconds past the
+  template time instead of 7000, on every network, before and after the upgrade. Bitcoin Cash Node
+  29.2.0 sends no `maxtime`, so this applies on mainnet today. There is no setting for it.
+  The 600 seconds only limits what is credited. A block that is found is still submitted anywhere
+  inside 7000 seconds past the template time (as before) or the node's `maxtime`, whichever
+  reaches further, with a warning when it is past `maxtime`: refusing it could never save the
+  reward, a node that sends no `maxtime` still accepts it today, and the node's limit may have
+  moved on since the last template.
+  Shares rejected this way report the existing `Ntime out of range` error (`invalid-ntime` on
+  SV2).
+  Covered by unit tests of the window, the template parsing, the V1 workbase check, the block
+  submit window and the SV2 custom-job path, including a custom-job block past `maxtime` that is
+  still submitted while its share is refused. On regtest, a pool whose node sends no `maxtime`
+  rejects a share 601 seconds past the job time as `Ntime out of range` and not one at 600
+  seconds. A pool whose templates carry a `maxtime` 900 seconds ahead (added by a test proxy)
+  rejects shares one second past it, answers a share at `maxtime` with a reason other than its
+  time, and never refuses a block for its time. The V1 block submit path isn't reached on
+  regtest, where the pool's difficulty floor of 1 keeps unhashed test shares from qualifying as
+  blocks.
+- **Stratum V2: per-worker stats behind one channel (extension `0x0002`).** The Mining Protocol
+  now grants worker-specific hashrate tracking in `RequestExtensions`. A proxy that combines many
+  miners into one extended channel can name the miner behind each share, and the pool credits the
+  share to worker `<user>.<name>` of the channel's own user, shown in the user's stats like a V1
+  worker. The name is a display name only: it never creates a user and never affects payouts or
+  difficulty. At most 64 names per channel and 1024 per user become workers; past that, shares go
+  to the channel's own worker. A name over 32 bytes, or with a byte outside printable ASCII, rejects
+  the share with `invalid-user-identity`. Clients that do not negotiate the extension are
+  unaffected. The Job Declaration server still refuses every extension. Unit tests cover the TLV
+  decoding, the negotiation and the crediting. The SV2 end-to-end test runs translator v0.9.2 with
+  the extension and checks that its miner's shares land on that miner's worker in the user's stats.
+- **SV2 end-to-end test: translator ports moved below the ephemeral range.** The translator listen
+  ports move from 34355–34358 to 24355–24358, outside Linux's default ephemeral range
+  (32768–60999). An outgoing connection could take one of the old ports first and fail the bind.
+- **SV2 end-to-end test: the first block and the worker-names block wait long enough.** The pool
+  rounds a channel's difficulty up to a whole number, so the test's translator mines at difficulty
+  2, and on a loaded runner the fixed 360-second wait for the first block could run out before
+  its first share. Both waits now scale to the miner's measured hashrate and the channel's
+  difficulty, as the later block waits already do, with 360 seconds as the floor. Before its first
+  share the miner's rate is read from its per-thread reports. Test harness only; no daemon change.
+
+---
+
 ## 1.10.1 — 2026-12-09
 
 **The stratum server changed:** rebuild and restart the pool for this to take effect. Nothing in a

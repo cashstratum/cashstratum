@@ -698,6 +698,36 @@ int main(void)
 					    "qvch8mmxy0rtfrlarg7ucrxxfzds5pamg73h7370aa87d80gyhqxq5nlegake",
 					    "bitcoincash") == 0, "32 byte P2PKH builds no script");
 
+		/* ...and is told apart from a bad address: valid checksum, unsupported type */
+		check(bch_addr_unsupported_type("bitcoincash:qvch8mmxy0rtfrlarg7ucrxxfzds5pamg73h7370aa87d80gyhqxq5nlegake",
+						"bitcoincash"), "32 byte P2PKH (prefixed) is reported as unsupported type");
+		check(bch_addr_unsupported_type("qvch8mmxy0rtfrlarg7ucrxxfzds5pamg73h7370aa87d80gyhqxq5nlegake",
+						"bitcoincash"), "32 byte P2PKH (bare) is reported as unsupported type");
+		check(!bch_addr_unsupported_type("qvch8mmxy0rtfrlarg7ucrxxfzds5pamg73h7370aa87d80gyhqxq5nlegake",
+						 "bchreg"), "32 byte P2PKH under the wrong network is not 'unsupported type'");
+		snprintf(buf, sizeof(buf), "%s", "qvch8mmxy0rtfrlarg7ucrxxfzds5pamg73h7370aa87d80gyhqxq5nlegake");
+		flip_char_at(buf, 10);
+		check(!bch_addr_unsupported_type(buf, "bitcoincash"),
+		      "32 byte P2PKH with a bad checksum is not 'unsupported type'");
+		check(!bch_addr_unsupported_type(P2SH32[0].addr, "bitcoincash") &&
+		      !bch_addr_unsupported_type(P2SH32[5].addr, "bchtest"),
+		      "valid P2SH32 is not 'unsupported type'");
+		/* Token-aware (type 2, 20 bytes) decodes cleanly but cannot be paid */
+		check(bch_addr_unsupported_type("bitcoincash:zqqsyqcyq5rqwzqfpg9scrgwpugpzysnzsve2tmffa",
+						"bitcoincash"), "token-aware P2PKH is reported as unsupported type");
+		{
+			uint8_t tok_hash[32];
+			size_t tok_len = 0;
+
+			check(bch_classify_address("bitcoincash:zqqsyqcyq5rqwzqfpg9scrgwpugpzysnzsve2tmffa",
+						   "bitcoincash", tok_hash, &tok_len) == BCH_ADDR_INVALID,
+			      "token-aware P2PKH is still refused");
+		}
+		check(!bch_addr_unsupported_type(NULL, "bitcoincash") &&
+		      !bch_addr_unsupported_type("rig01", "bitcoincash") &&
+		      !bch_addr_unsupported_type("", "bitcoincash"),
+		      "NULL, empty and non-address strings are not 'unsupported type'");
+
 		/* A typo'd bare P2SH32 is refused and not handed to the legacy
 		 * decoder as something else */
 		snprintf(buf, sizeof(buf), "%s", P2SH32[1].addr);

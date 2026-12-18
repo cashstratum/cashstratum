@@ -29,6 +29,7 @@
 #include "sv2_types.h"
 #include "sv2_work.h"
 #include "dropreason.h"
+#include "ntime_window.h"
 
 /* Nonce lengths are fixed at startup. Standard channels share nonce1length;
  * extended channels share nonce1length + nonce2length (the full pool space).
@@ -82,6 +83,10 @@ struct sv2_client {
 	/* The SetupConnection strings the useragent_diff table is matched
 	 * against, see setup_useragent(). Fixed once setup_ok is set. */
 	char useragent[SV2_USERAGENT_LEN];
+	/* Extension 0x0002 granted by RequestExtensions: SubmitSharesExtended
+	 * may carry a user_identity TLV naming the worker a share is credited
+	 * to. Read and written with atomics. */
+	bool worker_names;
 	/* refs: 1 while hashed; +1 per outstanding user outside the lock */
 	int refs;
 };
@@ -114,6 +119,7 @@ struct sv2_custom_job {
 	uint32_t version;
 	uint8_t prev_hash[32];	/* as on wire (U256 LE / header-internal) */
 	uint32_t min_ntime;
+	uint32_t maxtime;	/* node maxtime when the job was set, 0 if none */
 	uint32_t nbits;
 	uint32_t coinbase_tx_version;
 	uint8_t coinbase_prefix[SV2_MAX_B0_255];
@@ -154,6 +160,8 @@ struct sv2_share_job {
 	uint8_t en1[16];
 	uint8_t en1_len;
 	struct sv2_custom_job *custom;	/* a reference to the shared job if is_custom */
+	/* Extension 0x0002 worker name, empty for the channel's own worker */
+	char worker[SV2_MAX_TLV_USER_IDENTITY + 1];
 };
 
 struct sv2_job_slot {
@@ -1873,6 +1881,7 @@ static bool validate_custom_share(const struct sv2_custom_job *cj,
 				  uint32_t ntime, uint32_t nonce, uint32_t version,
 				  uchar hash[32], double *sdiff_out,
 				  char *err, size_t errsz);
+static bool custom_ntime_creditable(const struct sv2_custom_job *cj, uint32_t ntime);
 
 /* Immediate SubmitShares.Error from the event thread (pre-hash rejects). */
 static uint8_t *submit_error_reply(uint32_t channel_id, uint32_t seq,
@@ -1900,9 +1909,49 @@ static bool enqueue_share_job(struct sv2_share_job *job)
 	return false;
 }
 
+/* The extension 0x0002 worker a share is credited to, NULL for the channel's */
+static const char *job_worker(const struct sv2_share_job *job)
+{
+	return job->worker[0] ? job->worker : NULL;
+}
+
 /*
  * sshareq worker: PoW + account + reply. Same threads as SV1 mining.submit.
  */
+/* Rebuild and submit the block a custom-job share solves. */
+static void submit_custom_block(const struct sv2_share_job *job)
+{
+	uint8_t *blk = NULL;
+	size_t blen = 0;
+	uint8_t full_en[32];
+	uint8_t full_len;
+
+	if (!job->custom->token_len)
+		return;
+	full_len = (uint8_t)(job->en1_len + job->extranonce_len);
+	if (full_len > sizeof(full_en) ||
+	    (unsigned)job->en1_len + job->extranonce_len != full_len)
+		return;
+	memcpy(full_en, job->en1, job->en1_len);
+	memcpy(full_en + job->en1_len, job->extranonce, job->extranonce_len);
+	if (sv2_jd_rebuild_solved_block(job->custom->token, job->custom->token_len,
+					full_en, full_len, job->version, job->ntime,
+					job->nonce, job->custom->nbits,
+					job->custom->prev_hash, &blk, &blen)) {
+		bool acc = stratifier_sv2_submit_block_bin(blk, blen, job->instance_id, NULL);
+
+		LOGWARNING("SV2 custom block solve client %"PRId64
+			   " job %u %zu bytes enonce=%u %s",
+			   job->connector_id, job->custom->job_id,
+			   blen, full_len, acc ? "ACCEPTED" : "rejected/error");
+		dealloc(blk);
+	} else {
+		LOGWARNING("SV2 custom network-diff share but "
+			   "block rebuild failed (token miss / "
+			   "tx cache); PushSolution may still submit");
+	}
+}
+
 void sv2_strat_process_share_job(void *jobp)
 {
 	struct sv2_share_job *job = jobp;
@@ -1930,46 +1979,25 @@ void sv2_strat_process_share_job(void *jobp)
 					   job->ntime, job->nonce, job->version,
 					   hash, &sdiff, ebuf, sizeof(ebuf)))
 			goto err;
+		if (!custom_ntime_creditable(job->custom, job->ntime)) {
+			/* Past the node's maxtime: not credited, but a block it
+			 * solves is still submitted, as refusing one can never
+			 * save its reward and the maxtime known here may already
+			 * be out of date. */
+			if (stratifier_sv2_custom_solve(job->workbase_id, sdiff)) {
+				LOGWARNING("SV2 custom block solve with ntime %u past node maxtime, submitting",
+					   job->ntime);
+				submit_custom_block(job);
+			}
+			snprintf(ebuf, sizeof(ebuf), "invalid-ntime");
+			goto err;
+		}
 		if (!stratifier_sv2_account_share(job->instance_id, job->workbase_id,
 						  hash, sdiff, job->ch_diff, ebuf, sizeof(ebuf),
-						  &netdiff))
+						  &netdiff, job_worker(job)))
 			goto err;
-		if (netdiff && job->custom->token_len) {
-			uint8_t *blk = NULL;
-			size_t blen = 0;
-			uint8_t full_en[32];
-			uint8_t full_len;
-
-			full_len = (uint8_t)(job->en1_len + job->extranonce_len);
-			if (full_len <= sizeof(full_en) &&
-			    (unsigned)job->en1_len + job->extranonce_len == full_len) {
-				memcpy(full_en, job->en1, job->en1_len);
-				memcpy(full_en + job->en1_len, job->extranonce,
-				       job->extranonce_len);
-				if (sv2_jd_rebuild_solved_block(job->custom->token,
-								job->custom->token_len,
-								full_en, full_len,
-								job->version, job->ntime,
-								job->nonce,
-								job->custom->nbits,
-								job->custom->prev_hash,
-								&blk, &blen)) {
-					bool acc = stratifier_sv2_submit_block_bin(
-						blk, blen, job->instance_id, NULL);
-
-					LOGWARNING("SV2 custom block solve client %"PRId64
-						   " job %u %zu bytes enonce=%u %s",
-						   job->connector_id, job->custom->job_id,
-						   blen, full_len,
-						   acc ? "ACCEPTED" : "rejected/error");
-					dealloc(blk);
-				} else {
-					LOGWARNING("SV2 custom network-diff share but "
-						   "block rebuild failed (token miss / "
-						   "tx cache); PushSolution may still submit");
-				}
-			}
-		}
+		if (netdiff)
+			submit_custom_block(job);
 		if (ch)
 			note_share_success(ch, job->sequence_number,
 					   (uint64_t)job->ch_diff);
@@ -1984,7 +2012,8 @@ void sv2_strat_process_share_job(void *jobp)
 		if (job->is_standard || !job->extranonce_len) {
 			if (!stratifier_sv2_submit_share(job->instance_id, job->workbase_id,
 							 job->ntime, job->nonce, job->version,
-							 NULL, job->ch_diff, ebuf, sizeof(ebuf), &sdiff))
+							 NULL, job->ch_diff, ebuf, sizeof(ebuf), &sdiff,
+							 job_worker(job)))
 				goto err;
 		} else {
 			if (job->extranonce_len * 2 >= sizeof(nonce2hex)) {
@@ -1994,7 +2023,8 @@ void sv2_strat_process_share_job(void *jobp)
 			__bin2hex(nonce2hex, job->extranonce, job->extranonce_len);
 			if (!stratifier_sv2_submit_share(job->instance_id, job->workbase_id,
 							 job->ntime, job->nonce, job->version,
-							 nonce2hex, job->ch_diff, ebuf, sizeof(ebuf), &sdiff))
+							 nonce2hex, job->ch_diff, ebuf, sizeof(ebuf), &sdiff,
+							 job_worker(job)))
 				goto err;
 		}
 		if (ch)
@@ -2280,7 +2310,7 @@ static uint8_t *handle_set_custom_mining_job(struct sv2_client *c, const uint8_t
 	size_t plen = 0;
 	uint32_t job_id = 0;
 	int64_t wb_id = 0;
-	uint32_t tip_mintime, tip_nbits;
+	uint32_t tip_mintime, tip_nbits, tip_maxtime = 0;
 	int tip_height;
 	uint8_t tip_prev[32];
 	uint32_t err_ch = 0, err_req = 0;
@@ -2364,6 +2394,12 @@ static uint8_t *handle_set_custom_mining_job(struct sv2_client *c, const uint8_t
 		snprintf(ecode, sizeof(ecode), "invalid-ntime");
 		goto err;
 	}
+	/* Nor past the latest time the node says it will accept */
+	tip_maxtime = stratifier_sv2_node_maxtime();
+	if (tip_maxtime && req.min_ntime > tip_maxtime) {
+		snprintf(ecode, sizeof(ecode), "invalid-ntime");
+		goto err;
+	}
 	if (req.nbits != tip_nbits) {
 		snprintf(ecode, sizeof(ecode), "invalid-nbits");
 		goto err;
@@ -2399,6 +2435,7 @@ static uint8_t *handle_set_custom_mining_job(struct sv2_client *c, const uint8_t
 	cj->version = req.version;
 	memcpy(cj->prev_hash, req.prev_hash, 32);
 	cj->min_ntime = req.min_ntime;
+	cj->maxtime = tip_maxtime;
 	cj->nbits = req.nbits;
 	cj->coinbase_tx_version = req.coinbase_tx_version;
 	cj->coinbase_prefix_len = req.coinbase_prefix_len;
@@ -2517,6 +2554,20 @@ static size_t build_custom_coinbase(uint8_t *out, size_t outsz,
 			       cj->coinbase_tx_outputs, cj->coinbase_tx_outputs_len);
 }
 
+/* The node's limit for a custom job; 0 when it stated none. */
+static uint32_t custom_maxtime(const struct sv2_custom_job *cj)
+{
+	return ntime_effective_max(cj->maxtime, stratifier_sv2_node_maxtime());
+}
+
+/* A custom-job share is credited only up to the node's maxtime when stated,
+ * else up to the fixed roll past min_ntime. */
+static bool custom_ntime_creditable(const struct sv2_custom_job *cj, uint32_t ntime)
+{
+	/* A JD client picks its own time, so time_fixed doesn't apply */
+	return ntime_in_window(ntime, cj->min_ntime, custom_maxtime(cj), false);
+}
+
 /* Validate custom-job share PoW; fills hash and sdiff.
  * enonce1 is snapshotted under sv2_lock with the job (not live ch fields). */
 static bool validate_custom_share(const struct sv2_custom_job *cj,
@@ -2532,9 +2583,12 @@ static bool validate_custom_share(const struct sv2_custom_job *cj,
 	uint32_t le;
 	int i;
 
-	/* Same ntime window as the pool-template path (wb->ntime32 + 7000):
-	 * bound rolling above min_ntime so a runaway ntime cannot be credited. */
-	if (ntime < cj->min_ntime || (uint64_t)ntime > (uint64_t)cj->min_ntime + 7000 ||
+	/* Same block window as the pool-template path (ntime_window.h):
+	 * NTIME_SOLVE_MAX above min_ntime or the node's maxtime, whichever
+	 * reaches further, so a runaway ntime is refused. The tighter credit
+	 * check is the caller's (custom_ntime_creditable), which refuses a share
+	 * past it but still submits a block it solves. */
+	if (!ntime_solve_in_window(ntime, cj->min_ntime, custom_maxtime(cj)) ||
 	    (uint64_t)ntime > (uint64_t)time(NULL) + 7200) {
 		snprintf(err, errsz, "invalid-ntime");
 		return false;
@@ -2582,9 +2636,42 @@ static bool validate_custom_share(const struct sv2_custom_job *cj,
 	return true;
 }
 
+/*
+ * The worker an extension 0x0002 user_identity TLV names, into worker (empty
+ * for the channel's own worker). Only a connection that negotiated the
+ * extension is read: on any other the spec has unexpected TLVs ignored. The
+ * name is a display name, credited under the channel's own user by the
+ * stratifier and never used as an address. A "+d=" or "+diff=" token in it is
+ * removed and requests nothing, as the channel's difficulty is the channel's.
+ * Returns false when the message must be rejected: a TLV cut short, a
+ * user_identity over 32 bytes or with a byte outside printable ASCII, or a
+ * name workername_error() refuses, as it refuses a V1 worker name.
+ */
+static bool submit_worker_name(struct sv2_client *c, const uint8_t *payload, uint32_t len,
+			       uint32_t tlv_offset, char *worker, size_t workersz)
+{
+	struct identity_diff ignored;
+	int rc;
+
+	worker[0] = '\0';
+	if (!__atomic_load_n(&c->worker_names, __ATOMIC_RELAXED) || tlv_offset > len)
+		return true;
+	rc = sv2_tlv_user_identity(payload + tlv_offset, len - tlv_offset, worker, workersz);
+	if (rc == SV2_TLV_INVALID)
+		return false;
+	if (rc == SV2_TLV_NONE || !worker[0])
+		return true;
+	/* identity_diff() leaves a name workername_error() refuses as it is.
+	 * Removing a token can leave nothing, which is the channel's worker,
+	 * or a name V1 would refuse, such as one starting with a '.' */
+	identity_diff(worker, &ignored);
+	return !worker[0] || !workername_error(worker);
+}
+
 static uint8_t *handle_submit_extended(struct sv2_client *c, const uint8_t *payload,
 				       uint32_t len, size_t *replylen)
 {
+	char worker[SV2_MAX_TLV_USER_IDENTITY + 1];
 	struct sv2_submit_shares_extended sub;
 	struct sv2_channel *ch;
 	struct sv2_share_job *job;
@@ -2608,6 +2695,14 @@ static uint8_t *handle_submit_extended(struct sv2_client *c, const uint8_t *payl
 		channel_put(ch);
 		return submit_error_reply(sub.base.channel_id, sub.base.sequence_number,
 					  "invalid-channel-id", replylen);
+	}
+	/* Checked before anything is reserved or referenced */
+	if (!submit_worker_name(c, payload, len, sub.tlv_offset, worker, sizeof(worker))) {
+		channel_put(ch);
+		LOGINFO("SV2 client %"PRId64" ch %u rejected share: invalid user_identity TLV",
+			c->client_id, sub.base.channel_id);
+		return submit_error_reply(sub.base.channel_id, sub.base.sequence_number,
+					  "invalid-user-identity", replylen);
 	}
 
 	/* Read under sv2_lock, as sv2_strat_clear_instance() can zero it */
@@ -2695,11 +2790,16 @@ static uint8_t *handle_submit_extended(struct sv2_client *c, const uint8_t *payl
 		memcpy(job->en1, en1_snap, en1_len);
 	job->custom = cj;
 	cj = NULL;
+	memcpy(job->worker, worker, sizeof(job->worker));
 	if (!enqueue_share_job(job))
 		return submit_error_reply(sub.base.channel_id, sub.base.sequence_number,
 					  "internal-error", replylen);
 	return NULL; /* reply sent async from sshareq */
 }
+
+/* Optional extensions the Mining server grants through RequestExtensions.
+ * worker_names relies on 0x0002 being first. */
+static const uint16_t mining_extensions[] = { SV2_EXT_WORKER_HASHRATE };
 
 /* Called from connector when client is first accepted — store address/server */
 bool sv2_strat_note_client(int64_t client_id, const char *address, int port, int server)
@@ -3041,13 +3141,20 @@ uint8_t *sv2_strat_handle_frame(int64_t client_id, const uint8_t *frame,
 			return NULL;
 		if (c->setup_ok) {
 			uint16_t req_id = 0, req_cnt = 0;
+			uint32_t granted = 0;
 
-			ret = sv2_reply_request_extensions_unsupported(payload, plen,
-								       &req_id, &req_cnt,
-								       replylen);
-			if (ret)
-				LOGDEBUG("SV2 client %"PRId64" RequestExtensions id=%u (%u requested): none supported",
-					 client_id, req_id, req_cnt);
+			ret = sv2_reply_request_extensions(payload, plen, mining_extensions,
+							   sizeof(mining_extensions) /
+							   sizeof(mining_extensions[0]),
+							   &req_id, &req_cnt, &granted, replylen);
+			if (ret) {
+				/* The latest answer is what the client may use */
+				__atomic_store_n(&c->worker_names, (granted & 1) != 0,
+						 __ATOMIC_RELAXED);
+				LOGDEBUG("SV2 client %"PRId64" RequestExtensions id=%u (%u requested): %s",
+					 client_id, req_id, req_cnt,
+					 granted ? "0x0002 worker names granted" : "none supported");
+			}
 		}
 		client_put(c);
 		return ret;

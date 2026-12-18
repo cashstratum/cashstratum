@@ -4,8 +4,11 @@
  * RequestExtensions (extension 0x0001) through the frame dispatch of the
  * Mining server and, built with -DEXT_NEG_JD, of the Job Declaration server.
  * A request after SetupConnection is answered; before it, nothing is sent.
- * No extension is supported, so a non-empty request gets an Error that lists
- * every requested id as unsupported and nothing as required.
+ * The Mining server supports 0x0002 (worker-specific hashrate tracking): a
+ * request naming it gets a Success listing it once, and the connection notes
+ * it. The Job Declaration server supports nothing. A request with nothing
+ * supported gets an Error that lists every requested id as unsupported and
+ * nothing as required.
  */
 #include "config.h"
 #include <stdio.h>
@@ -142,6 +145,16 @@ bool stratifier_sv2_custom_tip(uint8_t __maybe_unused prev[32], uint32_t __maybe
 	return false;
 }
 
+uint32_t stratifier_sv2_node_maxtime(void)
+{
+	return 0;
+}
+
+bool stratifier_sv2_custom_solve(int64_t __maybe_unused workbase_id, double __maybe_unused sdiff)
+{
+	return false;
+}
+
 bool sv2_jd_enabled(void)
 {
 	return false;
@@ -273,6 +286,36 @@ static void expect_error(uint8_t *reply, size_t rlen, uint16_t request_id,
 	free(reply);
 }
 
+#ifndef EXT_NEG_JD
+/* Success listing exactly 0x0002 */
+static void expect_worker_names(uint8_t *reply, size_t rlen, uint16_t request_id)
+{
+	struct sv2_request_extensions_success ok;
+	struct sv2_frame fr;
+
+	require(reply != NULL, "a Success reply");
+	require(sv2_decode_header(reply, rlen, &fr), "reply header");
+	require(fr.extension_type == SV2_EXT_NEGOTIATION &&
+		fr.msg_type == SV2_MSG_REQUEST_EXTENSIONS_SUCCESS, "reply is Success");
+	require(sv2_decode_request_extensions_success(reply + SV2_FRAME_HEADER_LEN,
+						      fr.msg_length, &ok), "decode Success");
+	require(ok.request_id == request_id, "request id echoed");
+	require(ok.count == 1 && ok.extensions[0] == 0x0002, "0x0002 listed once");
+	free(reply);
+}
+
+static bool worker_names(int64_t id)
+{
+	ext_client_t *c = client_get(id, false);
+	bool on;
+
+	require(c != NULL, "client exists");
+	on = c->worker_names;
+	client_put(c);
+	return on;
+}
+#endif
+
 static void check_dispatch(int64_t id)
 {
 	const uint16_t only2[1] = { 0x0002 };
@@ -291,6 +334,7 @@ static void check_dispatch(int64_t id)
 
 	setup_done(id);
 
+#ifdef EXT_NEG_JD
 	/* 0x0002 is not supported: Error listing unsupported=[2], required=[] */
 	reply = request(id, SV2_EXT_NEGOTIATION, SV2_MSG_REQUEST_EXTENSIONS, payload, plen, &rlen);
 	expect_error(reply, rlen, 1, only2, 1);
@@ -299,6 +343,25 @@ static void check_dispatch(int64_t id)
 	plen = encode_req(payload, sizeof(payload), 0xbeef, mixed, 3);
 	reply = request(id, SV2_EXT_NEGOTIATION, SV2_MSG_REQUEST_EXTENSIONS, payload, plen, &rlen);
 	expect_error(reply, rlen, 0xbeef, mixed, 3);
+#else
+	/* Mining supports 0x0002: Success listing it, and the connection notes it */
+	require(!worker_names(id), "not granted before it is asked for");
+	reply = request(id, SV2_EXT_NEGOTIATION, SV2_MSG_REQUEST_EXTENSIONS, payload, plen, &rlen);
+	expect_worker_names(reply, rlen, 1);
+	require(worker_names(id), "granted once asked for");
+
+	/* With unknown and duplicate ids, only 0x0002 is listed, once */
+	plen = encode_req(payload, sizeof(payload), 0xbeef, mixed, 3);
+	reply = request(id, SV2_EXT_NEGOTIATION, SV2_MSG_REQUEST_EXTENSIONS, payload, plen, &rlen);
+	expect_worker_names(reply, rlen, 0xbeef);
+	require(worker_names(id), "still granted");
+
+	/* Unknown ids alone: Error, and the latest answer withdraws 0x0002 */
+	plen = encode_req(payload, sizeof(payload), 0xbeef, mixed + 1, 1);
+	reply = request(id, SV2_EXT_NEGOTIATION, SV2_MSG_REQUEST_EXTENSIONS, payload, plen, &rlen);
+	expect_error(reply, rlen, 0xbeef, mixed + 1, 1);
+	require(!worker_names(id), "withdrawn by a request without it");
+#endif
 
 	/* An empty request succeeds with an empty list */
 	plen = encode_req(payload, sizeof(payload), 9, NULL, 0);

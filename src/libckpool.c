@@ -1712,6 +1712,42 @@ out:
 	return ret;
 }
 
+/* True when a configuration key carries a credential, so its value must never
+ * reach a log line. Matching is case-insensitive: any key containing "pass",
+ * "secret", "token" or "private", a key named "auth" or "key", and any key
+ * ending in "_key" (sv2_static_key). */
+bool conf_key_is_secret(const char *key)
+{
+	static const char * const parts[] = { "pass", "secret", "token", "private" };
+	size_t len, i;
+
+	if (!key)
+		return false;
+	len = strlen(key);
+	for (i = 0; i < sizeof(parts) / sizeof(parts[0]); i++) {
+		size_t plen = strlen(parts[i]), j;
+
+		for (j = 0; j + plen <= len; j++) {
+			if (!strncasecmp(key + j, parts[i], plen))
+				return true;
+		}
+	}
+	if (!strcasecmp(key, "auth") || !strcasecmp(key, "key"))
+		return true;
+	if (len > 4 && !strcasecmp(key + len - 4, "_key"))
+		return true;
+	return false;
+}
+
+/* True for an inter-process command whose arguments carry a credential:
+ * subscribe and addproxy carry an upstream proxy password, globaluser a
+ * worker password. Such a command is logged by name only. */
+bool cmd_carries_secret(const char *buf)
+{
+	return cmdmatch(buf, "subscribe") || cmdmatch(buf, "addproxy") ||
+	       cmdmatch(buf, "globaluser");
+}
+
 bool parse_version_mask(const char *str, uint32_t *out)
 {
 	uint32_t val = 0;
@@ -2303,6 +2339,20 @@ bch_addr_type_t bch_classify_address(const char *addr, const char *cashaddr_pref
 			*hash_len = 20;
 		return type;
 	}
+}
+
+bool bch_addr_unsupported_type(const char *addr, const char *cashaddr_prefix)
+{
+	uint8_t hash[CASHADDR_HASH_MAX];
+	size_t len = 0;
+	bool is_p2sh = false;
+	bool unsupported = false;
+
+	if (unlikely(!addr || !cashaddr_prefix) || !bch_addr_is_cashaddr_shaped(addr))
+		return false;
+
+	cashaddr_decode_checked_ex(addr, cashaddr_prefix, hash, &len, &is_p2sh, &unsupported);
+	return unsupported;
 }
 
 int bch_address_to_script(char *out, const char *addr, const char *cashaddr_prefix)

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -1178,5 +1180,94 @@ func TestCanonicalAuthUserP2SH32(t *testing.T) {
 		if looksLikeCashAddr(s) {
 			t.Errorf("%q recognised as a CashAddr", s)
 		}
+	}
+}
+
+// writeRotatedLogFixture creates a live log, a plain rotated log and a
+// gzip-compressed rotated log in a temp dir and points logPath at the live one.
+func writeRotatedLogFixture(t *testing.T) string {
+	t.Helper()
+	useIsolatedCoinbaseState(t)
+	dir := t.TempDir()
+	origLogPath := logPath
+	logPath = filepath.Join(dir, "cashstratum.log")
+	t.Cleanup(func() { logPath = origLogPath })
+
+	write := func(name, body string) {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("cashstratum.log", "[2026-12-14 00:00:01.000] live line needle\n")
+	write("cashstratum.log.20261213", "[2026-12-13 12:00:00.000] Solved and confirmed block 700002 by x\n[2026-12-13 12:00:01.000] plain rotated needle\n")
+
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	zw.Write([]byte("[2026-12-12 12:00:00.000] Solved and confirmed block 700001 by y\n[2026-12-12 12:00:01.000] gz rotated needle\n"))
+	zw.Close()
+	write("cashstratum.log.20261212.gz", buf.String())
+	write("cashstratum.log.bak", "[x] Solved and confirmed block 700003 by z\n")
+	return dir
+}
+
+func TestRotatedLogFilesOrder(t *testing.T) {
+	dir := writeRotatedLogFixture(t)
+	for _, n := range []string{"cashstratum.log.20261213.1", "cashstratum.log.20261211.gz"} {
+		if err := os.WriteFile(filepath.Join(dir, n), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var got []string
+	for _, p := range rotatedLogFiles(logPath) {
+		got = append(got, filepath.Base(p))
+	}
+	want := []string{"cashstratum.log.20261213.1", "cashstratum.log.20261213", "cashstratum.log.20261212.gz", "cashstratum.log.20261211.gz"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("rotated = %v, want %v", got, want)
+	}
+}
+
+func TestHandleFindBlockSearchesRotatedLogs(t *testing.T) {
+	writeRotatedLogFixture(t)
+	for _, h := range []string{"700002", "700001"} {
+		rec := httptest.NewRecorder()
+		handleFindBlock(rec, httptest.NewRequest(http.MethodGet, "/find-block?height="+h, nil))
+		var resp FindBlockResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		if !resp.Found || len(resp.Lines) == 0 || !strings.Contains(resp.Lines[0], "block "+h) {
+			t.Fatalf("height %s: got %+v", h, resp)
+		}
+	}
+	rec := httptest.NewRecorder()
+	handleFindBlock(rec, httptest.NewRequest(http.MethodGet, "/find-block?height=700003", nil))
+	var resp FindBlockResponse
+	json.Unmarshal(rec.Body.Bytes(), &resp)
+	if resp.Found {
+		t.Fatalf("a .bak sibling must not be searched: %+v", resp)
+	}
+}
+
+func TestHandleGrepAndTailIncludeRotatedLogs(t *testing.T) {
+	writeRotatedLogFixture(t)
+	rec := httptest.NewRecorder()
+	handleGrep(rec, httptest.NewRequest(http.MethodGet, "/grep?pattern=needle", nil))
+	var g GrepResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &g); err != nil {
+		t.Fatal(err)
+	}
+	if len(g.Lines) != 3 || !strings.Contains(g.Lines[0], "gz rotated") || !strings.Contains(g.Lines[2], "live line") {
+		t.Fatalf("grep lines = %v", g.Lines)
+	}
+
+	rec = httptest.NewRecorder()
+	handleTail(rec, httptest.NewRequest(http.MethodGet, "/tail?lines=3", nil))
+	var tr TailResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &tr); err != nil {
+		t.Fatal(err)
+	}
+	if len(tr.Lines) != 3 || !strings.Contains(tr.Lines[0], "Solved and confirmed block 700002") || !strings.Contains(tr.Lines[2], "live line") {
+		t.Fatalf("tail lines = %v", tr.Lines)
 	}
 }

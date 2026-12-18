@@ -225,10 +225,16 @@ Split `workername` on its first `.` or `_` to get the rig label; see
 
 **Caveats.**
 
-- It greps the live `cashstratum.log` (or legacy `ckpool.log`) only. CashStratum
-  ships no rotation, so a height stays resolvable exactly as long as that file
-  retains the lines. Treat the call as a one-shot enrichment fired soon after
-  the solve, and persist the parsed row yourself.
+- It greps the live `cashstratum.log` (or legacy `ckpool.log`) first, then the
+  rotated siblings (`<log>.YYYYMMDD`, `<log>.YYYYMMDD.N`, either with `.gz`),
+  newest to oldest, and stops at the first file holding the block. The daemon
+  reopens its log by path every 60 seconds, so rename-based rotation is safe
+  (never `copytruncate`); the standalone cashtop tool
+  (github.com/cashstratum/cashtop) can do that rotation, opt-in, and
+  `clean-old-blocks.sh` prunes rotated logs after `ROTATED_LOG_DAYS`. A height
+  stays resolvable as long as a log holding it is kept. Treat the call as a
+  one-shot enrichment fired soon after the solve, and persist the parsed row
+  yourself.
 - `found: false` therefore means *"not in the current log"*, never *"no such
   block"*.
 - Found responses are cached in-process for the life of the service, so
@@ -479,21 +485,14 @@ host.
 
 ### cashtop
 
-`cashtop` is a **read-only terminal dashboard** for the pool host. It renders pool
-state in the terminal and does not write to the pool or its logs. It is interactive,
-so it has no systemd unit.
-
-Build it on the host with Go ≥ 1.26.1 (the version in `go.mod`):
-
-```bash
-cd api
-go build -ldflags="-s -w" -o cashtop ./cmd/cashtop
-```
-
-`install-cashstratum.sh` builds it next to the API when Go is present, and skips it
-with a warning otherwise. `post-install.sh` then links `/usr/local/bin/cashtop` and
-`~/cashtop` to the installed binary, so `cashtop` runs from any directory on the pool
-host. An existing non-symlink file at `/usr/local/bin/cashtop` is left alone.
+`cashtop` is a read-only terminal dashboard for the pool host. It lives in its own
+repository, [github.com/cashstratum/cashtop](https://github.com/cashstratum/cashtop), and
+is no longer built from this tree. `install-cashstratum.sh` downloads the pinned release
+(`CASHTOP_VERSION`) for the host architecture, verifies its sha256 against the release
+`checksums.txt`, and installs it as `api/cashtop`; a failed download only warns.
+`post-install.sh` then links `/usr/local/bin/cashtop` and `~/cashtop` to that binary. An
+existing non-symlink file at `/usr/local/bin/cashtop` is left alone. See the cashtop
+README for usage, the optional `cashtop index` service and `cashtop --demo=showcase`.
 
 ### Cross-compiling
 

@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/subtle"
 	"encoding/base64"
@@ -538,6 +539,9 @@ func tailFileLines(path string, n int) ([]string, error) {
 	if n <= 0 {
 		return []string{}, nil
 	}
+	if strings.HasSuffix(path, ".gz") {
+		return tailGzipLines(path, n)
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return []string{}, err
@@ -608,6 +612,159 @@ scanForward:
 	return lines, nil
 }
 
+// gzReadCloser closes both the gzip reader and the file under it.
+type gzReadCloser struct {
+	*gzip.Reader
+	f *os.File
+}
+
+func (g gzReadCloser) Close() error {
+	g.Reader.Close()
+	return g.f.Close()
+}
+
+// openLogReader opens a plain or gzip-compressed (".gz") log for streaming.
+func openLogReader(path string) (io.ReadCloser, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	if !strings.HasSuffix(path, ".gz") {
+		return f, nil
+	}
+	zr, err := gzip.NewReader(f)
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return gzReadCloser{zr, f}, nil
+}
+
+// tailGzipLines streams a compressed log and keeps only the last n lines.
+func tailGzipLines(path string, n int) ([]string, error) {
+	r, err := openLogReader(path)
+	if err != nil {
+		return []string{}, err
+	}
+	defer r.Close()
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	lines := []string{}
+	for scanner.Scan() {
+		lines = append(lines, textsafe.Clean(scanner.Text()))
+		if len(lines) >= 2*n {
+			kept := copy(lines, lines[len(lines)-n:])
+			lines = lines[:kept]
+		}
+	}
+	if len(lines) > n {
+		kept := copy(lines, lines[len(lines)-n:])
+		lines = lines[:kept]
+	}
+	return lines, scanner.Err()
+}
+
+// maxRotatedLogFiles bounds how many rotated logs one request may scan.
+const maxRotatedLogFiles = 60
+
+var rotatedLogSuffixRE = regexp.MustCompile(`^\.(\d{8})(?:\.(\d+))?(?:\.gz)?$`)
+
+// rotatedLogFiles lists the rotated siblings of the live log, newest first:
+// <base>.YYYYMMDD, <base>.YYYYMMDD.N, and either with a ".gz" suffix.
+// A collision suffix (.N) is a later rotation on the same day.
+func rotatedLogFiles(live string) []string {
+	if live == "" {
+		return nil
+	}
+	dir, base := filepath.Split(live)
+	if dir == "" {
+		dir = "."
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	type rot struct {
+		path string
+		date string
+		n    int
+	}
+	var found []rot
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasPrefix(name, base+".") {
+			continue
+		}
+		m := rotatedLogSuffixRE.FindStringSubmatch(strings.TrimPrefix(name, base))
+		if m == nil {
+			continue
+		}
+		n := 0
+		if m[2] != "" {
+			n, _ = strconv.Atoi(m[2])
+		}
+		found = append(found, rot{filepath.Join(dir, name), m[1], n})
+	}
+	sort.Slice(found, func(i, j int) bool {
+		if found[i].date != found[j].date {
+			return found[i].date > found[j].date
+		}
+		if found[i].n != found[j].n {
+			return found[i].n > found[j].n
+		}
+		return found[i].path < found[j].path
+	})
+	if len(found) > maxRotatedLogFiles {
+		found = found[:maxRotatedLogFiles]
+	}
+	out := make([]string, len(found))
+	for i, f := range found {
+		out[i] = f.path
+	}
+	return out
+}
+
+// tailLogLines returns the last n lines of the live log, topping up from the
+// rotated files (newest first) when the live file holds fewer than n.
+func tailLogLines(live string, n int) ([]string, error) {
+	lines, err := tailFileLines(live, n)
+	if err != nil || len(lines) >= n {
+		return lines, err
+	}
+	for _, rp := range rotatedLogFiles(live) {
+		older, rerr := tailFileLines(rp, n-len(lines))
+		if rerr != nil {
+			continue
+		}
+		lines = append(older, lines...)
+		if len(lines) >= n {
+			break
+		}
+	}
+	return lines, nil
+}
+
+// grepLogLines greps the live log and, while fewer than maxMatches lines were
+// found, the rotated files newest first. Results stay in chronological order
+// and are capped at the last maxMatches.
+func grepLogLines(live, pattern string, ignoreCase bool, maxMatches int) ([]string, error) {
+	lines, err := grepFileLines(live, pattern, ignoreCase, 0, maxMatches)
+	if err != nil && !os.IsNotExist(err) {
+		return lines, err
+	}
+	for _, rp := range rotatedLogFiles(live) {
+		if len(lines) >= maxMatches {
+			break
+		}
+		older, rerr := grepFileLines(rp, pattern, ignoreCase, 0, maxMatches-len(lines))
+		if rerr != nil {
+			continue
+		}
+		lines = append(older, lines...)
+	}
+	return lines, nil
+}
+
 // grepFileLines streams path line-by-line and returns up to the last maxMatches
 // lines matching pattern (plus optional before/after contextLines, matching
 // grep -C behavior) without spawning a child process. If pattern is not a
@@ -634,7 +791,7 @@ func grepFileLines(path string, pattern string, ignoreCase bool, contextLines in
 		}
 	}
 
-	f, err := os.Open(path)
+	f, err := openLogReader(path)
 	if err != nil {
 		return []string{}, err
 	}
@@ -844,7 +1001,7 @@ func handleTail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	lines, err := tailFileLines(logPath, numLines)
+	lines, err := tailLogLines(logPath, numLines)
 	if err != nil {
 		lines = []string{}
 	}
@@ -894,7 +1051,7 @@ func handleGrep(w http.ResponseWriter, r *http.Request) {
 	// QuoteMeta escapes REGEX metacharacters so /grep matches literally without
 	// spawning a shell or external grep process.
 	escapedPattern := regexp.QuoteMeta(pattern)
-	lines, err := grepFileLines(logPath, escapedPattern, ignoreCase, 0, numLines)
+	lines, err := grepLogLines(logPath, escapedPattern, ignoreCase, numLines)
 	if err != nil {
 		lines = []string{}
 	}
@@ -960,6 +1117,20 @@ func handleFindBlock(w http.ResponseWriter, r *http.Request) {
 		for _, pattern := range patterns {
 			if matches, err := grepFileLines(logPath, pattern, false, 5, 50); err == nil {
 				appendUnique(matches)
+			}
+		}
+	}
+
+	// Rotated logs, newest first: stop at the first file that holds the block.
+	if len(uniqueLines) == 0 {
+		for _, rp := range rotatedLogFiles(logPath) {
+			for _, pattern := range patterns {
+				if matches, err := grepFileLines(rp, pattern, false, 5, 50); err == nil {
+					appendUnique(matches)
+				}
+			}
+			if len(uniqueLines) > 0 {
+				break
 			}
 		}
 	}
@@ -1454,7 +1625,7 @@ func handleStats(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Get last 200 lines
-	if lines, err := tailFileLines(logPath, 200); err == nil && len(lines) > 0 {
+	if lines, err := tailLogLines(logPath, 200); err == nil && len(lines) > 0 {
 
 		// Parse lines in reverse order for most recent data
 		for i := len(lines) - 1; i >= 0; i-- {

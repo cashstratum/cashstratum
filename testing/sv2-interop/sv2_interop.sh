@@ -91,13 +91,17 @@ run_leg() {
 
 	url_file=$scratch/$leg.url
 	err_file=$scratch/$leg.responder.err
+	# Create the file first: the background redirection may not have run yet
+	# when the loop below first reads it, and a missing file would end the
+	# script under set -e.
+	: >"$url_file"
 	"$RESPONDER" -p 0 -n 1 "$@" >"$url_file" 2>"$err_file" &
 	harness_pid=$!
 
 	url=
 	tries=0
 	while [ $tries -lt 100 ]; do
-		url=$(sed -n '1{/^stratum2+tcp:\/\/.*\/./p;}' "$url_file")
+		url=$(sed -n '1{/^stratum2+tcp:\/\/.*\/./p;}' "$url_file" 2>/dev/null || true)
 		if [ -n "$url" ]; then
 			break
 		fi

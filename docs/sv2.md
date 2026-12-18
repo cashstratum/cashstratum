@@ -31,6 +31,7 @@ V1-only until you ask for SV2.
 | SV2 Mining Protocol, standard channels | Implemented. The pool sends a merkle root, so the client rolls only the nonce, ntime and version. |
 | Noise encryption and authentication | Always on. The pool authenticates with an authority key whose public half is part of the miner URL. |
 | Version rolling | Implemented on the BIP323 general-purpose bits, `0x1fffffe0`; see [`version_mask`](#version_mask). |
+| Worker-specific hashrate tracking (extension `0x0002`) | Implemented on the Mining Protocol. A proxy that sends one extended channel for many miners can name the worker behind each share; see [Per-worker stats behind one channel](#per-worker-stats-behind-one-channel-0x0002). |
 | Pool modes | `sv2url` is accepted in pool mode, solo mode (`-B`) and plain passthrough mode. Proxy, user proxy, node and redirector modes ignore it with a warning. |
 | Job Declaration (`sv2jdurl`) | Compiled in, **off by default and not supported for production**. See below. |
 | Template Distribution | Not provided. The pool builds work from its node's `getblocktemplate`, as for V1. |
@@ -413,12 +414,54 @@ A mistyped address, for example one with a bad checksum, is refused the same way
 Extension negotiation (extension type `0x0001`) is answered. After `SetupConnection.Success`, a
 `RequestExtensions` message gets:
 
-- `RequestExtensions.Success` when it asks for no extensions;
-- `RequestExtensions.Error` otherwise, listing every requested extension as unsupported.
+- `RequestExtensions.Success` listing the requested extensions the pool supports, or an empty
+  list when it asks for none;
+- `RequestExtensions.Error` when none of the requested extensions is supported, listing each of
+  them as unsupported.
 
-No optional SV2 extension is implemented. A client that requires one gets a definite answer
-rather than waiting for one. All other extension messages are discarded, as the specification
-requires.
+The Mining Protocol supports one optional extension, `0x0002`, described below. The Job
+Declaration server supports none and refuses every request. A client that requires an extension
+gets a definite answer rather than waiting for one. All other extension messages are discarded,
+as the specification requires.
+
+### Per-worker stats behind one channel (`0x0002`)
+
+A proxy such as the SRI translator can combine many miners into one extended channel. Without
+this extension the pool sees one worker for all of them. A client that negotiates `0x0002` adds
+a `user_identity` field (a TLV) to each `SubmitSharesExtended`, naming the miner that found the
+share. The pool then credits the share to the worker `<account>.<name>`, where `<account>` is
+the channel's own worker name up to its first `.` or `_`, spelled as the channel spelled it, and
+that worker shows in the user's stats like a V1 worker. A channel that opened as
+`qq….translator-proxy` gets `qq….rig7`.
+
+- **The name is a display name only.** It never creates a user, is never checked as an address
+  and never changes a payout. A name that looks like another user's worker still becomes a worker
+  of the channel's own user. Payouts, the coinbase and block credit follow the channel's
+  `user_identity`, as before.
+- **Difficulty stays per channel.** Vardiff, `mindiff`, the highdiff floor and a `+d=` pin apply
+  to the channel as a whole. A `+d=` in a worker name is removed and has no effect.
+- **Caps.** At most 64 names per channel become workers, and none once the user has 1024 workers
+  of any kind, counting V1 workers and workers restored from its stats at startup. Past either cap, shares are credited to the channel's own worker, and the pool logs the
+  cap once. The caps are fixed and have no configuration setting. A name becomes a worker only
+  once a share for it is accepted.
+- **Rejected names.** A name longer than 32 bytes, or with a byte outside printable ASCII, rejects
+  the share with `invalid-user-identity`, as does a name a V1 worker name may not have, such as
+  one starting with `.` or `_` or containing `/`. An empty name, or no name, credits the channel's
+  own worker.
+- **Only after negotiation.** A client that never asked for `0x0002` is unaffected: anything after
+  its share fields is ignored, as the specification requires.
+- Rejected shares are counted against the channel's own worker. A share refused with
+  `invalid-user-identity` is refused before it is accounted, so it is not counted as a reject.
+- The user's `workers` count is its connected sessions, so named workers are not in it; they
+  show in its `worker` list.
+
+To use it with translator v0.9.2, set both `supported_extensions = [2]` and
+`required_extensions = [2]`. The translator asks for extensions only when it requires them. The
+names are most useful with `aggregate_channels = true`, where every V1 miner shares one channel;
+the end-to-end test runs with one channel per miner. It then sends the part of each V1 miner's username after the first
+`.` (the whole username if there is none), cut to 32 bytes. A V1 miner authorising as
+`<address>.rig7` therefore shows as worker `<address>.rig7`, where `<address>` is the translator's
+`user_identity`.
 
 ## Connecting miners
 
@@ -487,8 +530,8 @@ The daemon log is `<logdir>/<name>.log`, for example `logs/cashstratum.log`. Lin
 
 | Log line | Meaning |
 |---|---|
-| `SV2 mining listen enabled on <host:port>` | `sv2url` was accepted at startup. |
-| `Configured serverurl[N]: <host:port> (SV2 mining)` | The SV2 listen address in the final list. |
+| `SV2 mining listen enabled on <host:port>` | `sv2url` was accepted at startup. Logged once the log file is open, so it is in the log file and on the console. A config test (`-T`) stops before that point and shows the `Configured serverurl` line below instead. |
+| `Configured serverurl[N]: <host:port> (SV2 mining)` | The SV2 listen address in the final list. Printed while the config is read, before the log file is open, so it appears on the console (or the journal) and in `-T` output, not in the log file. |
 | `SV2 Noise server keys ready (auth=... static=...)` | Keys loaded or generated; SV2 is serving. |
 | `SV2 authority URL path (stratum2+tcp://<host>:<port>/...)` | The pool URL to publish. |
 | `SV2 SetupConnection ok client N vendor=...` | A client completed setup. |
@@ -538,7 +581,7 @@ and `lastdisconnectreason` in the per-user stats record the same reason.
 
 | Symptom | Likely cause and fix |
 |---|---|
-| No `SV2 mining listen enabled` line | The binary has no SV2 (`-T` shows `sv2_compiled = 0`): rebuild with `--enable-sv2`. Or the instance runs in proxy, user proxy, node or redirector mode, which logs `Ignoring sv2url`. |
+| No `SV2 mining listen enabled` line in the log file | The binary has no SV2 (`-T` shows `sv2_compiled = 0`): rebuild with `--enable-sv2`. Or the instance runs in proxy, user proxy, node or redirector mode, which logs `Ignoring sv2url`. |
 | `configure` summary says `SV2 (Stratum V2).....: no` | Install libsodium development files, or fetch `src/secp256k1` with `git submodule update --init src/secp256k1`. Use `--enable-sv2` so this fails loudly. |
 | Startup exits with `Listen port clash` | `sv2url` uses the same port as a `serverurl` or another listen address. Pick distinct ports. |
 | Pool URL changes after a restart | The keys did not persist: they are under `/tmp`, or the key directory is missing or not writable. Look for `ephemeral this run` and `[new/ephemeral material]`. Set persistent key paths; the installers' `--sv2` option does this, so check the conf if you set up by hand. |
@@ -577,9 +620,11 @@ It checks that the daemon starts SV2 and completes `SetupConnection`, that the t
 the configured fee split. It also opens a standard channel with the in-tree client
 `test/sv2_miner` and checks the refusals `invalid-username` (bad-checksum CashAddr),
 `unsupported-min-extranonce-size`, and `unsupported-feature-flags` against a second daemon with
-`version_mask` `00000000`. It also runs a translator
-that requires extension `0x0002`, which the pool does not support: the pool replies
-`RequestExtensions.Error` and the translator refuses the pool.
+`version_mask` `00000000`. It also runs a translator that requires extension `0x0002` and
+checks that the shares of its V1 miner are credited to that miner's
+worker in the pool's user stats. Raw `test/sv2_miner` clients then check that a `user_identity`
+TLV is ignored without negotiation, and that one over 32 bytes is refused once it is
+negotiated.
 
 Requirements: Linux on x86_64; `bitcoind` and `bitcoin-cli` from Bitcoin Cash Node on `PATH`;
 `jq`, `tar`, `sha256sum`, and `curl` (or a local copy of the translator tarball); and a tree
@@ -631,8 +676,8 @@ GitHub-hosted runner. The `cashstratum/dev` self-hosted gate runs the `full` pro
   [What is supported](#what-is-supported).
 - **No pool-address fallback** for plain usernames in solo mode over SV2.
 - **`version_mask` is on or off for SV2.** Clients that roll may use all bits in `0x1fffffe0`.
-- **No optional SV2 extensions.** `RequestExtensions` (`0x0001`) is answered, but every optional
-  extension a client asks for is refused.
+- **One optional SV2 extension**, `0x0002` (worker-specific hashrate tracking), and only on the
+  Mining Protocol.
 - **No SV2 counters in the operator API**; the pool status line carries client and channel
   counts.
 - **The installers do not add `sv2url`.** With `--sv2` they build SV2 and point `sv2_authority_key`

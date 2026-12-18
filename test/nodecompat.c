@@ -141,6 +141,63 @@ static void test_templates(void)
 	test_template("no reply", NULL, false, 0, "");
 }
 
+/* maxtime and mutable are optional; when absent the pool's fixed ntime roll
+ * stays in force, and a malformed maxtime is ignored rather than trusted. */
+static void test_time_limit(const char *name, const char *extra, uint32_t want_maxtime,
+			    bool want_fixed)
+{
+	char json[1024];
+	connsock_t cs;
+	gbtbase_t gbt;
+	bool ok;
+
+	snprintf(json, sizeof(json), GBT_HEAD ",\"coinbasevalue\":312500000%s" GBT_TAIL, extra);
+	memset(&cs, 0, sizeof(cs));
+	memset(&gbt, 0, sizeof(gbt));
+	reply = json;
+	ok = gen_gbtbase(&cs, &gbt);
+	CHECK(ok, "%s: gen_gbtbase failed", name);
+	if (!ok)
+		return;
+	CHECK(gbt.maxtime == want_maxtime, "%s: maxtime %u, want %u", name, gbt.maxtime,
+	      want_maxtime);
+	CHECK(gbt.time_fixed == want_fixed, "%s: time_fixed %d, want %d", name, gbt.time_fixed,
+	      want_fixed);
+	clear_gbtbase(&gbt);
+}
+
+static void test_time_limits(void)
+{
+	/* BCHN today: mutable lists time, no maxtime */
+	test_time_limit("no maxtime", ",\"mintime\":1791270000,"
+			"\"mutable\":[\"time\",\"transactions\",\"prevblock\"]", 0, false);
+	test_time_limit("no mutable", "", 0, false);
+	/* A node stating its future limit */
+	test_time_limit("maxtime", ",\"maxtime\":1791274320,"
+			"\"mutable\":[\"time\",\"transactions\",\"prevblock\"]",
+			1791274320, false);
+	test_time_limit("time/increment", ",\"maxtime\":1791274320,"
+			"\"mutable\":[\"time/increment\",\"transactions\"]", 1791274320, false);
+	/* mintime == maxtime: the node drops time from mutable */
+	test_time_limit("time not mutable", ",\"maxtime\":1791273600,"
+			"\"mutable\":[\"transactions\",\"prevblock\"]", 1791273600, true);
+	/* mutable is advisory: without a maxtime it changes nothing */
+	test_time_limit("time/decrement only", ",\"mutable\":[\"time/decrement\"]", 0, false);
+	test_time_limit("empty mutable", ",\"mutable\":[]", 0, false);
+	test_time_limit("empty mutable with maxtime", ",\"maxtime\":1791274320,\"mutable\":[]",
+			1791274320, true);
+	test_time_limit("time/decrement with maxtime",
+			",\"maxtime\":1791274320,\"mutable\":[\"time/decrement\"]", 1791274320, true);
+	test_time_limit("mutable not an array", ",\"mutable\":\"time\"", 0, false);
+	/* Malformed maxtime values are ignored */
+	test_time_limit("string maxtime", ",\"maxtime\":\"1791274320\"", 0, false);
+	test_time_limit("negative maxtime", ",\"maxtime\":-1", 0, false);
+	test_time_limit("zero maxtime", ",\"maxtime\":0", 0, false);
+	test_time_limit("huge maxtime", ",\"maxtime\":4294967296", 0, false);
+	test_time_limit("real maxtime", ",\"maxtime\":1791274320.5", 0, false);
+	test_time_limit("max uint32 maxtime", ",\"maxtime\":4294967295", 4294967295u, false);
+}
+
 static void test_request_ids(void)
 {
 	connsock_t cs;
@@ -187,11 +244,12 @@ static void test_request_ids(void)
 int main(void)
 {
 	test_templates();
+	test_time_limits();
 	test_request_ids();
 	if (failures) {
 		fprintf(stderr, "nodecompat: %d failure(s)\n", failures);
 		return 1;
 	}
-	puts("nodecompat: request ids, coinbasetxn-free GBT, optional coinbaseaux and coinbasevalue guard passed");
+	puts("nodecompat: request ids, coinbasetxn-free GBT, optional coinbaseaux, coinbasevalue guard and time limits passed");
 	return 0;
 }

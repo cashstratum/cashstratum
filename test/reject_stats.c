@@ -252,6 +252,102 @@ static void test_best_diff_block_solve_guard(void)
 	assert(sdata.stats.best_diff == 120.0);
 }
 
+/* The share and solve ntime check on a workbase: 600 s past the workbase time
+ * without a node maxtime, maxtime when stated however far it reaches, extended
+ * by a newer template's maxtime, and no roll at all when the node fixes the
+ * time. */
+static void test_wb_ntime_window(void)
+{
+	sdata_t sdata = {0};
+	workbase_t wb = {0};
+	const uint32_t base = 1791273600;
+
+	wb.ntime32 = base;
+
+	/* No maxtime from the node: workbase time + 600 */
+	assert(NTIME_ROLL_MAX == 600);
+	assert(wb_ntime_ok(&sdata, &wb, base));
+	assert(wb_ntime_ok(&sdata, &wb, base + 600));
+	assert(!wb_ntime_ok(&sdata, &wb, base + 601));
+	assert(!wb_ntime_ok(&sdata, &wb, base + 7000));
+	assert(!wb_ntime_ok(&sdata, &wb, base - 1));
+	/* Another workbase's maxtime alone does not change one without */
+	sdata.node_maxtime = base + 7200;
+	assert(wb_ntime_ok(&sdata, &wb, base + 600));
+	assert(!wb_ntime_ok(&sdata, &wb, base + 601));
+
+	/* The node's future limit: nothing past maxtime */
+	sdata.node_maxtime = 0;
+	wb.maxtime = base + 300;
+	assert(wb_ntime_ok(&sdata, &wb, base));
+	assert(wb_ntime_ok(&sdata, &wb, base + 300));
+	assert(!wb_ntime_ok(&sdata, &wb, base + 301));
+	assert(!wb_ntime_ok(&sdata, &wb, base + 600));
+
+	/* A maxtime past the fallback is honoured as the node's limit */
+	wb.maxtime = base + 720;
+	assert(wb_ntime_ok(&sdata, &wb, base + 601));
+	assert(wb_ntime_ok(&sdata, &wb, base + 720));
+	assert(!wb_ntime_ok(&sdata, &wb, base + 721));
+
+	/* A newer template's maxtime applies to this older workbase too */
+	sdata.node_maxtime = base + 750;
+	assert(wb_ntime_ok(&sdata, &wb, base + 750));
+	assert(!wb_ntime_ok(&sdata, &wb, base + 751));
+	/* but an older one never narrows it */
+	sdata.node_maxtime = base + 500;
+	assert(wb_ntime_ok(&sdata, &wb, base + 720));
+	assert(!wb_ntime_ok(&sdata, &wb, base + 721));
+
+	/* Today's two hour limit, if a node stated it */
+	sdata.node_maxtime = 0;
+	wb.maxtime = base + 7200;
+	assert(wb_ntime_ok(&sdata, &wb, base + 7200));
+	assert(!wb_ntime_ok(&sdata, &wb, base + 7201));
+
+	/* "time" missing from mutable with a maxtime: the template time only */
+	wb.maxtime = base + 720;
+	wb.time_fixed = true;
+	assert(wb_ntime_ok(&sdata, &wb, base));
+	assert(!wb_ntime_ok(&sdata, &wb, base + 1));
+	/* without one it changes nothing */
+	wb.maxtime = 0;
+	assert(wb_ntime_ok(&sdata, &wb, base + 600));
+	assert(!wb_ntime_ok(&sdata, &wb, base + 601));
+}
+
+/* Submitting a found block: inside 7000 s or the node's maxtime, whichever
+ * reaches further, whatever mutable says. That is wider than the 600 s credit
+ * window: a block past it is still submitted. */
+static void test_solve_ntime_window(void)
+{
+	sdata_t sdata = {0};
+	workbase_t wb = {0};
+	const uint32_t base = 1791273600;
+
+	wb.ntime32 = base;
+	assert(solve_ntime_ok(&sdata, &wb, base));
+	assert(solve_ntime_ok(&sdata, &wb, base + 601));
+	assert(!wb_ntime_ok(&sdata, &wb, base + 601));
+	assert(solve_ntime_ok(&sdata, &wb, base + 7000));
+	assert(!solve_ntime_ok(&sdata, &wb, base + 7001));
+	assert(!solve_ntime_ok(&sdata, &wb, base - 1));
+
+	wb.maxtime = base + 300;
+	wb.time_fixed = true;
+	assert(solve_ntime_ok(&sdata, &wb, base + 301));
+	assert(solve_ntime_ok(&sdata, &wb, base + 7000));
+	assert(!solve_ntime_ok(&sdata, &wb, base + 7001));
+
+	wb.maxtime = base + 7100;
+	assert(solve_ntime_ok(&sdata, &wb, base + 7100));
+	assert(!solve_ntime_ok(&sdata, &wb, base + 7101));
+	/* a newer template's maxtime reaches further */
+	sdata.node_maxtime = base + 7150;
+	assert(solve_ntime_ok(&sdata, &wb, base + 7150));
+	assert(!solve_ntime_ok(&sdata, &wb, base + 7151));
+}
+
 #ifdef HAVE_SV2
 static void test_queued_custom_tip(void)
 {
@@ -302,7 +398,7 @@ static void test_sv2_stale_custom_reject(void)
 	HASH_ADD_I64(sdata.stratum_instances, id, &client);
 	ckpool.sdata = &sdata;
 
-	assert(!stratifier_sv2_account_share(7, 9, hash, 1e9, 512, errbuf, sizeof(errbuf), NULL));
+	assert(!stratifier_sv2_account_share(7, 9, hash, 1e9, 512, errbuf, sizeof(errbuf), NULL, NULL));
 	assert(!strcmp(errbuf, "stale-share"));
 	assert(worker.rstats.buckets[RB_STALE] == 1 && user.rstats.buckets[RB_STALE] == 1);
 	/* Credited at the job's difficulty, not the connection's current one */
@@ -311,12 +407,80 @@ static void test_sv2_stale_custom_reject(void)
 
 	/* An unauthorised worker is rejected as that, stale or not */
 	client.authorised = false;
-	assert(!stratifier_sv2_account_share(7, 9, hash, 1e9, 512, errbuf, sizeof(errbuf), NULL));
+	assert(!stratifier_sv2_account_share(7, 9, hash, 1e9, 512, errbuf, sizeof(errbuf), NULL, NULL));
 	assert(!strcmp(errbuf, "unauthorized-worker"));
 	assert(worker.rstats.buckets[RB_STALE] == 1 && worker.rstats.buckets[RB_WORKER] == 1);
 	assert(!client.ref);
 
 	HASH_DEL(sdata.stratum_instances, &client);
+	ckpool.sdata = saved;
+	cklock_destroy(&sdata.instance_lock);
+	cklock_destroy(&sdata.workbase_lock);
+}
+
+/* A share whose extension 0x0002 user_identity names a worker is credited to
+ * "<user>.<name>" under the channel's own user, while the channel's worker
+ * and difficulty are left as they were. A share short of the job difficulty
+ * names no worker into existence. */
+static void test_sv2_named_worker_share(void)
+{
+	sdata_t sdata = {0}, *saved = ckpool.sdata;
+	workbase_t wb = {0};
+	worker_instance_t worker = {0}, *named;
+	user_instance_t user = {0};
+	stratum_instance_t client = {0};
+	unsigned char hash[32] = {1}, hash2[32] = {2};
+	char errbuf[64];
+
+	cklock_init(&sdata.workbase_lock);
+	cklock_init(&sdata.instance_lock);
+	mutex_init(&sdata.share_lock);
+	mutex_init(&sdata.uastats_lock);
+	sdata.current_workbase = &wb;
+	sdata.blockchange_id = wb.id = 10;
+	wb.diff = wb.network_diff = 1e15;
+	/* Above any share here, so no best-diff bookkeeping */
+	sdata.stats.best_diff = 1000000000000LL;
+	snprintf(user.username, sizeof(user.username), "bchreg:qminer");
+	worker.workername = "bchreg:qminer.proxy";
+	worker.user_instance = &user;
+	client.id = 7;
+	client.sdata = &sdata;
+	client.authorised = true;
+	client.worker_instance = &worker;
+	client.user_instance = &user;
+	client.diff = client.start_diff = 512;
+	client.best_diff = 1e12;
+	HASH_ADD_I64(sdata.stratum_instances, id, &client);
+	ckpool.sdata = &sdata;
+
+	assert(stratifier_sv2_account_share(7, 10, hash, 1e9, 512, errbuf, sizeof(errbuf),
+					    NULL, "rig7"));
+	named = user.worker_instances;
+	assert(named && !named->next && named != &worker);
+	assert(!strcmp(named->workername, "bchreg:qminer.rig7") && named->user_instance == &user);
+	assert(named->shares == 512 && named->dsps1 > 0 && named->last_share.tv_sec);
+	/* Its first share's best diff is the new worker's, not the channel's */
+	assert(named->best_diff == 1e9 && named->best_ever == 1e9);
+	assert(!worker.best_diff && !worker.best_ever);
+	assert(!worker.shares && !worker.dsps1 && user.shares == 512);
+	assert(client.diff == 512 && client.dsps1 > 0 && !client.ref);
+
+	/* Short of the job difficulty: rejected, and no worker is made */
+	assert(!stratifier_sv2_account_share(7, 10, hash2, 100, 512, errbuf, sizeof(errbuf),
+					     NULL, "rig8"));
+	assert(!strcmp(errbuf, "difficulty-too-low"));
+	assert(user.worker_instances == named && !named->next);
+
+	/* The accepted share again under a new name: a duplicate, and no worker
+	 * is made for a share that was not accepted */
+	assert(!stratifier_sv2_account_share(7, 10, hash, 1e9, 512, errbuf, sizeof(errbuf),
+					     NULL, "rig9"));
+	assert(!strcmp(errbuf, "duplicate-share"));
+	assert(user.worker_instances == named && !named->next && client.sv2_nnamed == 1);
+
+	HASH_DEL(sdata.stratum_instances, &client);
+	free(client.sv2_named);
 	ckpool.sdata = saved;
 	cklock_destroy(&sdata.instance_lock);
 	cklock_destroy(&sdata.workbase_lock);
@@ -385,10 +549,13 @@ int main(void)
 	test_client_rejects();
 	test_entity_rejects();
 	test_best_diff_block_solve_guard();
+	test_wb_ntime_window();
+	test_solve_ntime_window();
 
 #ifdef HAVE_SV2
 	test_queued_custom_tip();
 	test_sv2_stale_custom_reject();
+	test_sv2_named_worker_share();
 	test_sv2_solo_coinb2();
 #endif
 	assert(add_reject_diff(100, 42) == 142);

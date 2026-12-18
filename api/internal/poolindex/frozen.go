@@ -87,6 +87,11 @@ type Solve struct {
 // a frozen round.
 var ErrUnknownSolve = errors.New("poolindex: unknown solve height")
 
+// ErrReadOnly is returned by the calls that rewrite a frozen round when the
+// index is a reader: only the process that owns the cache writes the round
+// store.
+var ErrReadOnly = errors.New("poolindex: the round store is written by the cache owner")
+
 func (fr FrozenRound) clone() FrozenRound {
 	fr.Addresses = append([]FrozenAddress(nil), fr.Addresses...)
 	return fr
@@ -100,10 +105,32 @@ func (ix *Index) openRoundStore() error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("round store: %w", err)
 	}
+	top, err := ix.readRoundStore()
+	if err != nil {
+		return err
+	}
+	if ix.baseKnown {
+		return nil
+	}
+	if top >= 0 {
+		// Records without a baseline: never reach below what is stored.
+		if err := ix.writeBaseline(top); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// readRoundStore loads every record and the baseline into ix.frozen,
+// replacing what was there, and returns the highest stored height (-1 when
+// none). It never writes.
+func (ix *Index) readRoundStore() (int64, error) {
+	dir := ix.opt.RoundStore
 	ents, err := os.ReadDir(dir)
 	if err != nil {
-		return fmt.Errorf("round store: %w", err)
+		return -1, fmt.Errorf("round store: %w", err)
 	}
+	ix.frozen = map[int64]*FrozenRound{}
 	var top int64 = -1
 	for _, e := range ents {
 		if !e.IsDir() {
@@ -130,19 +157,15 @@ func (ix *Index) openRoundStore() error {
 	if raw, err := os.ReadFile(filepath.Join(dir, baselineFile)); err == nil {
 		if b, err := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64); err == nil && b >= 0 {
 			ix.frozenBase, ix.baseKnown = b, true
-			return nil
 		}
 	}
-	if top >= 0 {
-		// Records without a baseline: never reach below what is stored.
-		if err := ix.writeBaseline(top); err != nil {
-			return err
-		}
-	}
-	return nil
+	return top, nil
 }
 
 func (ix *Index) writeBaseline(h int64) error {
+	if ix.reader {
+		return nil
+	}
 	if err := atomicWrite(filepath.Join(ix.opt.RoundStore, baselineFile), []byte(strconv.FormatInt(h, 10)+"\n")); err != nil {
 		return fmt.Errorf("round store: %w", err)
 	}
@@ -156,7 +179,7 @@ func (ix *Index) writeBaseline(h int64) error {
 // existed is never frozen from possibly pruned sharelogs. A failure stops
 // the pass; the next sync retries.
 func (ix *Index) syncFrozen() {
-	if ix.opt.RoundStore == "" || ix.opt.Root == "" {
+	if ix.opt.RoundStore == "" || ix.opt.Root == "" || ix.reader {
 		return
 	}
 	if !ix.baseKnown {
@@ -424,6 +447,9 @@ func writeNew(path string, data []byte) error {
 
 // rewriteFrozen saves a record whose status or empty hash changed.
 func (ix *Index) rewriteFrozen(fr *FrozenRound) error {
+	if ix.reader {
+		return ErrReadOnly
+	}
 	raw, err := json.MarshalIndent(fr, "", "  ")
 	if err != nil {
 		return err
@@ -497,6 +523,7 @@ func (ix *Index) setStatusLocked(height int64, status string) {
 	}
 	b.Status = status
 	ix.dirty.blocks[height] = true
+	ix.noteLocal(height, "", 0, status)
 	if status == StatusOrphaned {
 		ix.orphans[height] = true
 	} else {
@@ -546,6 +573,7 @@ func (ix *Index) VerifySolveHash(height int64, hash string) (bool, error) {
 	if b != nil && b.Hash != hash && (fr == nil || changed) {
 		b.Hash = hash
 		ix.dirty.blocks[height] = true
+		ix.noteLocal(height, hash, 0, "")
 		_ = ix.flush()
 		changed = true
 	}

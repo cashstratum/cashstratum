@@ -130,6 +130,153 @@ static void test_submit_decode(void)
 	expect(sub.nonce == 0xdeadbeef, "nonce");
 }
 
+/* A SubmitSharesExtended with an extranonce of en_len bytes, then tail */
+static size_t build_extended_submit(uint8_t *buf, uint8_t en_len, const uint8_t *tail,
+				    size_t tail_len)
+{
+	uint8_t *p = buf;
+	uint8_t en[32];
+
+	memset(en, 0xab, sizeof(en));
+	sv2_write_u32(&p, 1);
+	sv2_write_u32(&p, 2);
+	sv2_write_u32(&p, 3);
+	sv2_write_u32(&p, 4);
+	sv2_write_u32(&p, 5);
+	sv2_write_u32(&p, 0x20000000);
+	sv2_write_b0_32(&p, en, en_len);
+	memcpy(p, tail, tail_len);
+	return (size_t)(p - buf) + tail_len;
+}
+
+/* Extension 0x0002 user_identity TLVs: type U16+U8 and length U16, little
+ * endian as SRI's parsers-sv2 encodes them */
+static void test_user_identity_tlv(void)
+{
+	struct sv2_submit_shares_extended sub;
+	uint8_t buf[256], tlv[128];
+	char name[64];
+	size_t len;
+	int i;
+
+	/* The decoder finds where the TLVs begin, past a variable extranonce */
+	{
+		static const uint8_t t[9] = { 0x02, 0x00, 0x01, 0x04, 0x00, 'r', 'i', 'g', '7' };
+
+		len = build_extended_submit(buf, 8, t, sizeof(t));
+		expect(sv2_decode_submit_shares_extended(buf, (uint32_t)len, &sub),
+		       "extended submit with TLV decodes");
+		expect(sub.tlv_offset == 24 + 1 + 8 && sub.extranonce_len == 8,
+		       "TLV offset is after the extranonce");
+		expect(sv2_tlv_user_identity(buf + sub.tlv_offset,
+					     (uint32_t)(len - sub.tlv_offset),
+					     name, sizeof(name)) == SV2_TLV_FOUND &&
+		       !strcmp(name, "rig7"), "user_identity read from the submit");
+		len = build_extended_submit(buf, 0, NULL, 0);
+		expect(sv2_decode_submit_shares_extended(buf, (uint32_t)len, &sub) &&
+		       sub.tlv_offset == len, "no TLV: offset at the end");
+	}
+
+	/* Little endian: 0x0002 is 02 00, a length of 10 is 0a 00 */
+	{
+		static const uint8_t le[15] = { 0x02, 0x00, 0x01, 0x0a, 0x00,
+						'W', 'o', 'r', 'k', 'e', 'r', '_', '0', '0', '1' };
+		static const uint8_t be[15] = { 0x00, 0x02, 0x01, 0x00, 0x0a,
+						'W', 'o', 'r', 'k', 'e', 'r', '_', '0', '0', '1' };
+
+		expect(sv2_tlv_user_identity(le, sizeof(le), name, sizeof(name)) == SV2_TLV_FOUND &&
+		       !strcmp(name, "Worker_001"), "little endian TLV read");
+		/* Read little endian, this is extension 0x0200 with a 2560 byte
+		 * value: cut short */
+		expect(sv2_tlv_user_identity(be, sizeof(be), name, sizeof(name)) == SV2_TLV_INVALID,
+		       "big endian bytes are not a 0x0002 TLV");
+	}
+
+	/* No TLVs at all */
+	expect(sv2_tlv_user_identity(tlv, 0, name, sizeof(name)) == SV2_TLV_NONE && !name[0],
+	       "empty TLV area: none");
+
+	/* 32 bytes is the most, 33 rejects the message */
+	tlv[0] = 0x02; tlv[1] = 0x00; tlv[2] = 0x01; tlv[3] = 32; tlv[4] = 0x00;
+	memset(tlv + 5, 'x', 33);
+	expect(sv2_tlv_user_identity(tlv, 5 + 32, name, sizeof(name)) == SV2_TLV_FOUND &&
+	       strlen(name) == 32, "32 byte user_identity accepted");
+	tlv[3] = 33;
+	expect(sv2_tlv_user_identity(tlv, 5 + 33, name, sizeof(name)) == SV2_TLV_INVALID,
+	       "33 byte user_identity rejected");
+
+	/* A byte outside printable ASCII rejects the message: a newline in a
+	 * name could otherwise start a forged log line */
+	{
+		static const uint8_t bad[] = { '\n', '\r', 0x1b, 0x7f, 0x80, 0xff };
+		size_t b;
+
+		for (b = 0; b < sizeof(bad); b++) {
+			tlv[3] = 8;
+			memcpy(tlv + 5, "rig1x[20", 8);
+			tlv[5 + 4] = bad[b];
+			expect(sv2_tlv_user_identity(tlv, 5 + 8, name, sizeof(name)) == SV2_TLV_INVALID,
+			       "user_identity holding a non-printable byte rejected");
+		}
+	}
+
+	/* An empty value is valid and names nothing */
+	tlv[3] = 0;
+	expect(sv2_tlv_user_identity(tlv, 5, name, sizeof(name)) == SV2_TLV_FOUND && !name[0],
+	       "empty user_identity found, empty");
+
+	/* Truncated header, and a length past the end */
+	expect(sv2_tlv_user_identity(tlv, 4, name, sizeof(name)) == SV2_TLV_INVALID,
+	       "truncated TLV header rejected");
+	expect(sv2_tlv_user_identity(tlv, 1, name, sizeof(name)) == SV2_TLV_INVALID,
+	       "single trailing byte rejected");
+	tlv[3] = 4;
+	memcpy(tlv + 5, "rig7", 4);
+	expect(sv2_tlv_user_identity(tlv, 5 + 3, name, sizeof(name)) == SV2_TLV_INVALID,
+	       "length past the end rejected");
+	/* A length past the end is caught for unknown types too */
+	tlv[0] = 0x03;
+	expect(sv2_tlv_user_identity(tlv, 5 + 3, name, sizeof(name)) == SV2_TLV_INVALID,
+	       "unknown type with length past the end rejected");
+
+	/* Unknown types, and another field of 0x0002, are skipped, however
+	 * long; the first user_identity is used */
+	len = 0;
+	tlv[len++] = 0x03; tlv[len++] = 0x00; tlv[len++] = 0x01; tlv[len++] = 40; tlv[len++] = 0;
+	memset(tlv + len, 0x01, 40);	/* not printable, not ours */
+	len += 40;
+	tlv[len++] = 0x02; tlv[len++] = 0x00; tlv[len++] = 0x02; tlv[len++] = 2; tlv[len++] = 0;
+	tlv[len++] = 0x00; tlv[len++] = 0xff;
+	tlv[len++] = 0x02; tlv[len++] = 0x00; tlv[len++] = 0x01; tlv[len++] = 4; tlv[len++] = 0;
+	memcpy(tlv + len, "rigA", 4);
+	len += 4;
+	tlv[len++] = 0x02; tlv[len++] = 0x00; tlv[len++] = 0x01; tlv[len++] = 4; tlv[len++] = 0;
+	memcpy(tlv + len, "rigB", 4);
+	len += 4;
+	expect(sv2_tlv_user_identity(tlv, (uint32_t)len, name, sizeof(name)) == SV2_TLV_FOUND &&
+	       !strcmp(name, "rigA"), "unknown types skipped, first user_identity used");
+	/* ...but a later invalid one still rejects the message */
+	tlv[len - 2] = '\n';
+	expect(sv2_tlv_user_identity(tlv, (uint32_t)len, name, sizeof(name)) == SV2_TLV_INVALID,
+	       "a later invalid user_identity rejects");
+	/* Only unknown types: none */
+	expect(sv2_tlv_user_identity(tlv, 45, name, sizeof(name)) == SV2_TLV_NONE,
+	       "only unknown types: none");
+
+	/* Printable ASCII only, 0x20 to 0x7E */
+	tlv[0] = 0x02; tlv[1] = 0x00; tlv[2] = 0x01; tlv[3] = 1; tlv[4] = 0;
+	for (i = 0; i < 256; i++) {
+		int want = i >= 0x20 && i <= 0x7e ? SV2_TLV_FOUND : SV2_TLV_INVALID;
+
+		tlv[5] = (uint8_t)i;
+		if (sv2_tlv_user_identity(tlv, 6, name, sizeof(name)) != want) {
+			fprintf(stderr, "byte 0x%02x\n", i);
+			expect(0, "only printable ASCII accepted");
+			break;
+		}
+	}
+}
+
 static void test_pt_ct_len(void)
 {
 	expect(sv2_pt_len_to_ct_len(0) == 0, "empty ct");
@@ -925,6 +1072,38 @@ static void test_request_extensions_roundtrip(void)
 		dealloc(frame);
 	}
 
+	/* The Mining server supports 0x0002: the same request gets a Success
+	 * listing only that, and reports it granted */
+	{
+		static const uint8_t expected_frame[12] = {
+			0x01, 0x00, 0x01, 0x06, 0x00, 0x00, /* ext=0x0001, msg=0x01, len=6 */
+			0x01, 0x00,                         /* request_id=1 */
+			0x01, 0x00,                         /* supported count=1 */
+			0x02, 0x00                          /* 0x0002 LE */
+		};
+		static const uint16_t mining[1] = { SV2_EXT_WORKER_HASHRATE };
+		static const uint16_t none_of_these[2] = { 0x0003, 0x0004 };
+		uint16_t rid = 0, cnt = 0;
+		uint32_t granted = 0;
+		size_t rlen = 0;
+		uint8_t *frame = sv2_reply_request_extensions(buf, (uint32_t)len, mining, 1,
+							      &rid, &cnt, &granted, &rlen);
+
+		expect(frame != NULL && rlen == sizeof(expected_frame) &&
+		       !memcmp(frame, expected_frame, sizeof(expected_frame)),
+		       "Mining answers [2, 0x4c54, 0x5052] with Success [2]");
+		expect(rid == 1 && cnt == 3 && granted == 1, "0x0002 reported granted");
+		dealloc(frame);
+
+		/* Nothing supported among them: Error, nothing granted */
+		frame = sv2_reply_request_extensions(buf, (uint32_t)len, none_of_these, 2,
+						     &rid, &cnt, &granted, &rlen);
+		expect(frame != NULL && granted == 0 && rlen > SV2_FRAME_HEADER_LEN &&
+		       frame[2] == SV2_MSG_REQUEST_EXTENSIONS_ERROR,
+		       "nothing supported requested: Error");
+		dealloc(frame);
+	}
+
 	/* Roundtrip Success and Error with non-empty arrays */
 	memset(&ok, 0, sizeof(ok));
 	ok.request_id = 42;
@@ -993,6 +1172,7 @@ int main(void)
 	test_setup_connection();
 	test_open_success_roundtrip();
 	test_submit_decode();
+	test_user_identity_tlv();
 	test_pt_ct_len();
 	test_oversized_str_reject();
 	test_jd_allocate_roundtrip();

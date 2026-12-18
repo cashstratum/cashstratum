@@ -14,7 +14,7 @@ Run your pool. Choose direct payouts or username-based mining. Inspect the work 
   <img alt="CashStratum — Your pool. Your rules. Direct payouts, native CashAddr and verifiable blocks." src=".github/assets/readme/hero-light.webp" width="100%">
 </picture>
 
-[![Release v1.10.1](.github/assets/readme/badge-release.svg)](https://github.com/cashstratum/cashstratum/releases/tag/v1.10.1)
+[![Release v1.11.0](.github/assets/readme/badge-release.svg)](https://github.com/cashstratum/cashstratum/releases/tag/v1.11.0)
 [![143 verified BCH blocks](.github/assets/readme/badge-proofs.svg)](docs/proofs/)
 [![Regtest and testnet before engine releases](.github/assets/readme/badge-validation.svg)](#release-validation)
 [![License: GPL v3 or later](.github/assets/readme/badge-license.svg)](COPYING)
@@ -51,7 +51,7 @@ The [proof index](docs/proofs/) contains the full hash, explorer link and excerp
 Clone a release on Linux, then run the guided installer:
 
 ```bash
-git clone --branch v1.10.1 --depth 1 https://github.com/cashstratum/cashstratum.git
+git clone --branch v1.11.0 --depth 1 https://github.com/cashstratum/cashstratum.git
 cd cashstratum
 bash install-cashstratum.sh
 ```
@@ -76,6 +76,7 @@ Newest first. **Restart** means the stratum server changed, so pools rebuild and
 
 | Release | Date | Restart | What changed |
 |---|---|:---:|---|
+| [v1.11.0](https://github.com/cashstratum/cashstratum/releases/tag/v1.11.0) | 2026-12-18 | yes | Proxy mode (`-p`, `-u`, `csproxy`) negotiates version rolling with its upstream (BIP310), offers miners only the granted bits, and forwards in-grant shares with their version bits, which were previously sent without them. |
 | [v1.10.1](https://github.com/cashstratum/cashstratum/releases/tag/v1.10.1) | 2026-12-09 | yes | Security fix: client strings (user agent, SV2 setup fields) are sanitised and capped before they are stored or logged; log lines are no longer split. See [docs/security/log-injection.md](docs/security/log-injection.md). |
 | [v1.10.0](https://github.com/cashstratum/cashstratum/releases/tag/v1.10.0) | 2026-12-09 | yes | Opt-in Stratum V2 Mining server (`--enable-sv2`, installers `--sv2`) next to V1, with Noise encryption; P2SH32 payout addresses. See [docs/sv2.md](docs/sv2.md). |
 | [v1.9.0](https://github.com/cashstratum/cashstratum/releases/tag/v1.9.0) | 2026-11-22 | yes | `useragent_diff` conf table for per-client minimum difficulty (NiceHash, MiningRigRentals, Braiins built in); solo miners get authorize and difficulty before the first job. |
@@ -145,36 +146,17 @@ deployment and comparison interface. See the [API guide](docs/operator-api.md).
 
 ## cashtop: a terminal dashboard for your pool
 
-`cashtop` runs on the pool host over SSH and reads the pool's own files and the node's read-only
-RPC. It never writes inside the pool install and never calls a mutating RPC method. The installer
-builds it on the host when Go is available and puts it on `PATH`, so you just run `cashtop`.
+[`cashtop`](https://github.com/cashstratum/cashtop) is a read-only terminal dashboard that runs
+on the pool host over SSH: pool hashrate, round effort and odds, workers, block history, and the
+`monitor.sh` feed. It never writes inside the pool install and never calls a mutating RPC method.
+It is developed and released in its own repository. The installer downloads the pinned release,
+checks its sha256 and puts it on `PATH`, so you just run `cashtop`.
 
 <img alt="cashtop dashboard: pool hashrate, round effort and odds, the Block Meter, best shares since the last block and recent blocks." src=".github/assets/cashtop/dashboard.webp" width="100%">
 
-- **Dashboard.** Pool hashrate, round effort and odds, time since the last network block, and the
-  difficulty change. The Block Meter shows the best share against network difficulty, with the
-  round effort measured against past blocks.
-- **Workers and addresses.** Rig types, live and stale state, and per-address round work. Each
-  share is listed with its difficulty against the network.
-- **Blocks.** Block history with effort, confirmations and reward. Enter on a block opens the
-  sharelog for that height, with the winning share highlighted.
-- **Feed.** The filtering rules of `monitor.sh`, in a scrollable pane.
-- **Block found.** A full-screen celebration, the terminal bell and desktop notifications where
-  the terminal supports them. `--quiet` turns it off.
-
-<table>
-  <tr>
-    <td><img alt="Blocks tab with effort, confirmations and rewards" src=".github/assets/cashtop/blocks.webp"></td>
-    <td><img alt="Sharelog drill-down for a solved height with the winning share" src=".github/assets/cashtop/drilldown.webp"></td>
-  </tr>
-  <tr>
-    <td><img alt="Workers tab with rig types and live or stale state" src=".github/assets/cashtop/workers.webp"></td>
-    <td><img alt="Block-found celebration" src=".github/assets/cashtop/celebration.webp"></td>
-  </tr>
-</table>
-
-Screenshots use `cashtop --demo=showcase`, which generates synthetic data. Try it without a pool:
-`cd api && go run ./cmd/cashtop --demo=showcase`.
+Try it without a pool: `cashtop --demo=showcase` generates synthetic data. Usage, the optional
+background indexer and releases are documented in the
+[cashtop repository](https://github.com/cashstratum/cashtop).
 
 ## Choose your node
 

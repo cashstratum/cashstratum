@@ -37,6 +37,15 @@
 #define SV2_MSG_REQUEST_EXTENSIONS_ERROR	0x02
 #define SV2_MAX_REQ_EXTENSIONS			256
 
+/* Worker-specific hashrate tracking (SV2 extension 0x0002): a user_identity
+ * TLV appended to SubmitSharesExtended. A TLV is a 3 byte type (U16
+ * extension_type, U8 field_type) and a U16 length, both little endian as on
+ * the rest of the wire, then the value. */
+#define SV2_EXT_WORKER_HASHRATE			0x0002
+#define SV2_TLV_USER_IDENTITY			0x01
+#define SV2_TLV_HEADER_LEN			5
+#define SV2_MAX_TLV_USER_IDENTITY		32
+
 /* Mining protocol message types */
 #define SV2_MSG_OPEN_STANDARD_MINING_CHANNEL		0x10
 #define SV2_MSG_OPEN_STANDARD_MINING_CHANNEL_SUCCESS	0x11
@@ -275,6 +284,7 @@ struct sv2_submit_shares_extended {
 	struct sv2_submit_shares_standard base;
 	uint8_t extranonce[SV2_MAX_B0_32];
 	uint8_t extranonce_len;
+	uint32_t tlv_offset;	/* Where the fields end and any TLVs begin */
 };
 
 struct sv2_submit_shares_success {

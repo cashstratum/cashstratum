@@ -567,8 +567,9 @@ else
     echo -e "${RED}Warning: monitor.sh not found at $MONITOR_SCRIPT or $SCRIPT_DIR${NC}"
 fi
 
-# cashtop (interactive terminal dashboard): built by install-cashstratum.sh when
-# Go is present. No systemd unit -- only expose the binary in the user's home.
+# cashtop (interactive terminal dashboard): the pinned release binary downloaded and
+# checksum-verified by install-cashstratum.sh. No systemd unit -- only expose the
+# binary in the user's home and on PATH.
 CASHTOP_LINKED=false
 CASHTOP_ON_PATH=false
 if [ -x "$API_DIR/cashtop" ]; then

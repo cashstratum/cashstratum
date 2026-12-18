@@ -46,6 +46,20 @@ type Cursor struct {
 	Size       int64  `json:"size"`
 	HeadLen    int64  `json:"head_len"`
 	HeadSHA256 string `json:"head_sha256"`
+	// Drain is the position in a renamed-away file that was still being
+	// drained when the cursor was taken; zero when nothing was draining.
+	// New ignores it: the file is no longer at the path, so the caller
+	// locates it and hands it back with Adopt.
+	Drain DrainPos `json:"drain,omitzero"`
+}
+
+// DrainPos identifies a position in a file that was renamed away from the
+// tailed path, the same way Cursor does for the file at the path.
+type DrainPos struct {
+	Inode      uint64 `json:"inode"`
+	Offset     int64  `json:"offset"`
+	HeadLen    int64  `json:"head_len"`
+	HeadSHA256 string `json:"head_sha256"`
 }
 
 // Line is one complete line with the position it started at.
@@ -118,6 +132,28 @@ func New(path string, from *Cursor, opt Options) (*Tailer, error) {
 	return t, nil
 }
 
+// Follow creates a tailer for path that first reads f, an already open file
+// that may no longer be at path (a rotated-away log), from offset. f is read
+// like a file that was just renamed away: to its end, then drained for the
+// grace period once path holds a different file, so lines the writer still
+// appends to it are not lost. On success the tailer owns f; on error the
+// caller still does.
+func Follow(path string, f *os.File, offset int64, opt Options) (*Tailer, error) {
+	t, err := New(path, nil, opt)
+	if err != nil {
+		return nil, err
+	}
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if st.Size() < offset {
+		return nil, ErrCursorMismatch
+	}
+	t.cur = &source{f: f, ino: inodeOf(st), offset: offset, size: st.Size()}
+	return t, nil
+}
+
 // Close releases the open files.
 func (t *Tailer) Close() {
 	if t.cur != nil {
@@ -128,14 +164,43 @@ func (t *Tailer) Close() {
 }
 
 // Cursor describes the position in the file currently being followed.
+// While the path is missing after a rename, that is the file still being
+// drained.
 func (t *Tailer) Cursor() Cursor {
-	if t.cur == nil {
+	s := t.cur
+	if s == nil {
+		s = t.old
+	}
+	if s == nil {
 		return Cursor{}
 	}
-	c := Cursor{Inode: t.cur.ino, Offset: t.cur.offset, Size: t.cur.size}
-	c.HeadLen = min(int64(headBytes), t.cur.offset)
-	c.HeadSHA256 = headHash(t.cur.f, c.HeadLen)
+	c := Cursor{Inode: s.ino, Offset: s.offset, Size: s.size}
+	c.HeadLen = min(int64(headBytes), s.offset)
+	c.HeadSHA256 = headHash(s.f, c.HeadLen)
+	if s == t.cur && t.old != nil {
+		o := t.old
+		c.Drain = DrainPos{Inode: o.ino, Offset: o.offset, HeadLen: min(int64(headBytes), o.offset)}
+		c.Drain.HeadSHA256 = headHash(o.f, c.Drain.HeadLen)
+	}
 	return c
+}
+
+// Adopt makes f, a file already renamed away from the path, the file being
+// drained, from offset and for a fresh grace period. A restart uses it to
+// finish a file the previous run was still draining (Cursor.Drain). On
+// success the tailer owns f; on error the caller still does.
+func (t *Tailer) Adopt(f *os.File, offset int64) error {
+	st, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if st.Size() < offset {
+		return ErrCursorMismatch
+	}
+	t.dropOld()
+	t.old = &source{f: f, ino: inodeOf(st), offset: offset, size: st.Size()}
+	t.end = t.opt.Now().Add(t.opt.Drain)
+	return nil
 }
 
 // Draining reports whether a rotated-away file is still being read.

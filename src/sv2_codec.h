@@ -54,6 +54,17 @@ bool sv2_decode_submit_shares_standard(const uint8_t *payload, uint32_t len,
 				       struct sv2_submit_shares_standard *out);
 bool sv2_decode_submit_shares_extended(const uint8_t *payload, uint32_t len,
 				       struct sv2_submit_shares_extended *out);
+
+/* Scan the TLV fields after a message's own fields (extension 0x0002) for a
+ * user_identity. Other types are skipped. Returns SV2_TLV_FOUND with the
+ * first one copied to out as a C string (outsz > 32), SV2_TLV_NONE if there
+ * is none, or SV2_TLV_INVALID if a TLV is cut short, or any user_identity is
+ * over 32 bytes or holds a byte outside printable ASCII (0x20-0x7E): the
+ * message must then be rejected. */
+#define SV2_TLV_INVALID	(-1)
+#define SV2_TLV_NONE	0
+#define SV2_TLV_FOUND	1
+int sv2_tlv_user_identity(const uint8_t *tlv, uint32_t len, char *out, size_t outsz);
 bool sv2_decode_close_channel(const uint8_t *payload, uint32_t len,
 			      struct sv2_close_channel *out);
 
@@ -225,8 +236,18 @@ bool sv2_encode_request_extensions_error(uint8_t *buf, size_t bufsz, size_t *out
 bool sv2_decode_request_extensions_error(const uint8_t *payload, uint32_t len,
 					 struct sv2_request_extensions_error *out);
 
-/* Decode RequestExtensions and build the full reply frame (Success if 0
- * extensions requested, Error listing all as unsupported otherwise). */
+/* Decode RequestExtensions and build the full reply frame. Success lists the
+ * requested ids found in supported[] (at most 32), in request order and each
+ * once, and is also the answer to an empty request; Error lists every
+ * requested id as unsupported when none of them is. Bit i of *accepted_out is
+ * set when supported[i] was granted. */
+uint8_t *sv2_reply_request_extensions(const uint8_t *payload, uint32_t len,
+				      const uint16_t *supported, unsigned int nsupported,
+				      uint16_t *request_id_out, uint16_t *count_out,
+				      uint32_t *accepted_out, size_t *replylen);
+
+/* As above with nothing supported: Success if 0 extensions requested, Error
+ * listing all as unsupported otherwise. */
 uint8_t *sv2_reply_request_extensions_unsupported(const uint8_t *payload, uint32_t len,
 						  uint16_t *request_id_out,
 						  uint16_t *count_out,

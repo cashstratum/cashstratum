@@ -454,6 +454,9 @@ func startRoundIndex(ctx context.Context, roundConfPath string) {
 		LogPath:    logPath,
 		CacheDir:   roundIndexDir(),
 		RoundStore: roundsDir(),
+		// The API owns its cache and the frozen-round writes; a cashtop on
+		// the same box must never turn it into a reader.
+		Mode: poolindex.ModeWriter,
 	}
 	ix, err := poolindex.Open(opt)
 	if err != nil {
